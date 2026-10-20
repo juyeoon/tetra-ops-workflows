@@ -1,0 +1,20 @@
+# Terraform (.terraform.lock.hcl은 커밋한다)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform/plan.txt
+
+# 생성물: 레이어 zip(scripts/build_layers.sh), 함수 zip(archive_file)
+build/
+
+# 시뮬레이션 (package-lock.json은 커밋한다)
+tools/sim/node_modules/
+
+# Python
+__pycache__/
+.venv/
+
+# 문서(dev-docs/에 모음)와 Claude Code 지침은 커밋하지 않는다
+dev-docs/
+CLAUDE.md

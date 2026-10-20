@@ -1,0 +1,15 @@
+{
+  "env": "dev",
+  "platform_domain": "tetraops.cloud",
+  "schedule_group": "tetra-dev-events",
+  "scheduler_role_arn": "arn:aws:iam::000000000000:role/tetra-dev-scheduler",
+  "scheduler_dlq_arn": "arn:aws:sqs:ap-northeast-2:000000000000:tetra-dev-scheduler-dlq",
+  "hosting_start_sfn_arn": "arn:aws:states:ap-northeast-2:000000000000:stateMachine:tetra-dev-hosting-start",
+  "event_open_sfn_arn": "arn:aws:states:ap-northeast-2:000000000000:stateMachine:tetra-dev-event-open",
+  "event_end_sfn_arn": "arn:aws:states:ap-northeast-2:000000000000:stateMachine:tetra-dev-event-end",
+  "copy_template_lambda_arn": "arn:aws:lambda:ap-northeast-2:000000000000:function:tetra-dev-wf-copy-template",
+  "event_json_lambda_arn": "arn:aws:lambda:ap-northeast-2:000000000000:function:tetra-dev-wf-event-json",
+  "kvs_lambda_arn": "arn:aws:lambda:ap-northeast-2:000000000000:function:tetra-dev-wf-kvs",
+  "gitops_lambda_arn": "arn:aws:lambda:ap-northeast-2:000000000000:function:tetra-dev-wf-gitops",
+  "event_check_lambda_arn": "arn:aws:lambda:ap-northeast-2:000000000000:function:tetra-dev-wf-event-check"
+}

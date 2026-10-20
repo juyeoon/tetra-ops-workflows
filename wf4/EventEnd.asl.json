@@ -1,0 +1,524 @@
+{
+  "Comment": "WF4 이벤트 종료. hosting_end_at에 EventBridge Scheduler(event-end-{event_id})가 시작한다. KVS 닫기(active·entryOpen false) → 닫힘 확인 → 이벤트 파일 읽기 → (열린 적 있으면) 동결 해제 + 집계 Job → 파일 삭제 → 앱 삭제 확인. S3 live 폴더와 KVS 키는 남긴다. Console 리스너가 hosting → ENDED·event → EXPIRED / hosting → END_FAILED를 기록한다",
+  "QueryLanguage": "JSONata",
+  "TimeoutSeconds": 3600,
+  "StartAt": "Init",
+  "States": {
+    "Init": {
+      "Type": "Pass",
+      "Comment": "입력({tenant_id, event_id, slug}, 재실행 때만 aggregate_run 2 이상)은 여기서만 읽는다. aggregateSet은 이벤트 파일에서 바꿀 필드만 담는다(aggregateRun은 입력에 있을 때만, 없으면 차트 기본 1)",
+      "Assign": {
+        "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $id := $in.event_id; $run := $in.aggregate_run; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', ($exists($run) ? ($type($run) = 'number' ? ($run >= 2 and $run = $floor($run)) : false) : true) ? '' : 'aggregate_run' ]; '' & $join($bad[$ != ''], ', ') ) %}",
+        "eventId": "{% $type($states.input.event_id) = 'number' ? $states.input.event_id : null %}",
+        "kvsKey": "{% $states.input.slug & '.' & $states.input.tenant_id %}",
+        "healthUrl": "{% 'https://' & $states.input.slug & '.' & $states.input.tenant_id & '.${platform_domain}/api/issuance/health' %}",
+        "opsValuesFilePath": "{% 'events/${env}/' & $states.input.event_id & '.yaml' %}",
+        "argoAppSetName": "events",
+        "argoAppName": "{% 'event-' & $states.input.event_id %}",
+        "aggregateSet": "{% ( $r := $states.input.aggregate_run; $merge([{ 'frozen': false, 'aggregate': true }, $type($r) = 'number' ? { 'aggregateRun': $r } : {}]) ) %}",
+        "kvsLambdaArn": "${kvs_lambda_arn}",
+        "gitopsLambdaArn": "${gitops_lambda_arn}",
+        "eventCheckLambdaArn": "${event_check_lambda_arn}"
+      },
+      "Next": "ValidateInput"
+    },
+    "ValidateInput": {
+      "Type": "Choice",
+      "Comment": "tenant_id 12자, event_id 양의 정수, slug 8자, aggregate_run은 있으면 2 이상 정수. 검사식은 Init의 inputErrors 한곳에 둔다",
+      "Choices": [
+        {
+          "Condition": "{% $inputErrors = '' %}",
+          "Next": "CloseEvent"
+        }
+      ],
+      "Default": "InvalidInput"
+    },
+    "InvalidInput": {
+      "Type": "Fail",
+      "Error": "InvalidInput",
+      "Cause": "{% 'ValidateInput: 형식이 틀린 입력 키: ' & $inputErrors %}"
+    },
+    "CloseEvent": {
+      "Type": "Task",
+      "Comment": "KVS patch active: false, entryOpen: false. 대기방(router)과 API(api-gate)가 모두 404가 된다. 키가 없으면(KvsKeyNotFound) 닫을 것이 없으므로 그 에러만 다음 단계로 넘긴다. 같은 값이면 같은 결과라 재실행에 안전",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $kvsLambdaArn %}",
+        "Payload": {
+          "action": "patch",
+          "key": "{% $kvsKey %}",
+          "eventId": "{% $eventId %}",
+          "active": false,
+          "entryOpen": false
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["KvsKeyNotFound"],
+          "Assign": {
+            "closedCheckCount": 0
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "WaitClosed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CloseEvent"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "KvsFailed"
+        }
+      ],
+      "Assign": {
+        "closedCheckCount": 0
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "WaitClosed"
+    },
+    "KvsFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "WaitClosed": {
+      "Type": "Wait",
+      "Comment": "KVS 변경은 엣지에 수 초 뒤 반영된다",
+      "Seconds": 10,
+      "Next": "CheckClosed"
+    },
+    "CheckClosed": {
+      "Type": "Task",
+      "Comment": "GET {이벤트 주소}/api/issuance/health(Lambda tetra-dev-wf-event-check, mode closed). 404 + x-tetra-gate: closed면 READY, 그 밖은 WAITING(엣지 반영 전). FAILED는 쓰지 않는다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $eventCheckLambdaArn %}",
+        "Payload": {
+          "action": "check",
+          "mode": "closed",
+          "url": "{% $healthUrl %}",
+          "eventId": "{% $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CheckClosed"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "EventCheckFailed"
+        }
+      ],
+      "Assign": {
+        "closedCheckCount": "{% $closedCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "IsClosed"
+    },
+    "EventCheckFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "IsClosed": {
+      "Type": "Choice",
+      "Comment": "10초 x 18회 = 최대 3분 대기",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.state = 'READY' %}",
+          "Next": "ReadEventFile"
+        },
+        {
+          "Condition": "{% $states.input.state = 'WAITING' and $closedCheckCount < 18 %}",
+          "Next": "WaitClosed"
+        }
+      ],
+      "Default": "EventCloseTimedOut"
+    },
+    "EventCloseTimedOut": {
+      "Type": "Fail",
+      "Error": "EventCloseTimedOut",
+      "Cause": "{% 'IsClosed: ' & $healthUrl & ' 마지막 ' & $string($states.input.status) & ', ' & $states.input.detail & ', 확인 ' & $closedCheckCount & '회 (3분 초과)' %}"
+    },
+    "ReadEventFile": {
+      "Type": "Task",
+      "Comment": "gitops read로 이벤트 파일을 읽는다. 결과 {exists, fields}로 HasEventFile이 갈래를 고른다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "read",
+          "filePath": "{% $opsValuesFilePath %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "ReadEventFile"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Output": "{% $states.result.Payload %}",
+      "Next": "HasEventFile"
+    },
+    "HasEventFile": {
+      "Type": "Choice",
+      "Comment": "파일 없음 = 이미 지워짐(재실행). 앱 삭제 확인은 거친다. scaledUp이 true가 아님 = 이벤트가 열린 적 없음(WF2-2 실패 등): 집계할 것이 없어 바로 삭제. scaledUp 키가 없어도 '열린 적 없음'으로 본다($not(... = true))",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.exists = false %}",
+          "Next": "RefreshEventsAppSet"
+        },
+        {
+          "Condition": "{% $not($states.input.fields.scaledUp = true) %}",
+          "Next": "DeleteEventFile"
+        }
+      ],
+      "Default": "StartAggregate"
+    },
+    "StartAggregate": {
+      "Type": "Task",
+      "Comment": "gitops patch frozen: false + aggregate: true(+ aggregateRun). 동결을 풀어야 ArgoCD가 집계 Job 커밋을 반영한다. scaledUp은 집계가 Redis를 쓰므로 true로 둔다(파일 삭제가 곧 축소)",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "patch",
+          "filePath": "{% $opsValuesFilePath %}",
+          "set": "{% $aggregateSet %}",
+          "commitMessage": "{% 'wf4: aggregate event ' & $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "StartAggregate"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "commitSha": "{% $states.result.Payload.commitSha %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "RefreshForAggregate"
+    },
+    "RefreshForAggregate": {
+      "Type": "Task",
+      "Comment": "frozen 해제는 ApplicationSet이 읽는 값이라 ApplicationSet argocd/events를 refresh해 바로 반영되게 한다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "refreshAppSet",
+          "appSetName": "{% $argoAppSetName %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "RefreshForAggregate"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "aggregateCheckCount": 0
+      },
+      "Output": {},
+      "Next": "WaitAggregate"
+    },
+    "WaitAggregate": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "CheckAggregate"
+    },
+    "CheckAggregate": {
+      "Type": "Task",
+      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = 집계 Job 완료(Healthy) + 반영 커밋이 commitSha 포함, DEGRADED = 집계 Job 실패",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "appStatus",
+          "appName": "{% $argoAppName %}",
+          "commitSha": "{% $commitSha %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CheckAggregate"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "aggregateCheckCount": "{% $aggregateCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "IsAggregateDone"
+    },
+    "IsAggregateDone": {
+      "Type": "Choice",
+      "Comment": "30초 x 60회 = 최대 30분 대기. TODO(미정): 집계 실제 소요 시간 확인 후 조정. 집계 Job이 실패(DEGRADED)하면 파일을 지우지 않고 실패 — 운영자가 aggregate_run: 2로 다시 실행한다",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.state = 'READY' %}",
+          "Next": "DeleteEventFile"
+        },
+        {
+          "Condition": "{% $states.input.state = 'DEGRADED' %}",
+          "Next": "AggregateFailed"
+        },
+        {
+          "Condition": "{% $states.input.state = 'WAITING' and $aggregateCheckCount < 60 %}",
+          "Next": "WaitAggregate"
+        }
+      ],
+      "Default": "AggregateTimedOut"
+    },
+    "AggregateFailed": {
+      "Type": "Fail",
+      "Error": "EventAppDegraded",
+      "Cause": "{% 'IsAggregateDone: 앱 ' & $argoAppName & ' Degraded(집계 Job 실패), ' & $states.input.detail & ', 확인 ' & $aggregateCheckCount & '회' %}"
+    },
+    "AggregateTimedOut": {
+      "Type": "Fail",
+      "Error": "AggregateTimedOut",
+      "Cause": "{% 'IsAggregateDone: 앱 ' & $argoAppName & ' 상태 ' & $states.input.state & ' (' & $states.input.detail & '), 확인 ' & $aggregateCheckCount & '회 (30분 초과)' %}"
+    },
+    "DeleteEventFile": {
+      "Type": "Task",
+      "Comment": "gitops delete로 이벤트 파일을 지운다(이미 없으면 커밋 없이 성공). ApplicationSet이 앱을 지우고 API·Redis·Job이 함께 사라진다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "delete",
+          "filePath": "{% $opsValuesFilePath %}",
+          "commitMessage": "{% 'wf4: end event ' & $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "DeleteEventFile"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Output": "{% $states.result.Payload %}",
+      "Next": "RefreshEventsAppSet"
+    },
+    "RefreshEventsAppSet": {
+      "Type": "Task",
+      "Comment": "ApplicationSet argocd/events를 refresh해 파일 삭제(앱 삭제)를 바로 반영한다. 파일이 이미 없던 재실행도 여기부터 앱 삭제 확인을 거친다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "refreshAppSet",
+          "appSetName": "{% $argoAppSetName %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "RefreshEventsAppSet"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "removeCheckCount": 0
+      },
+      "Output": {},
+      "Next": "WaitAppRemoved"
+    },
+    "WaitAppRemoved": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "CheckAppRemoved"
+    },
+    "CheckAppRemoved": {
+      "Type": "Task",
+      "Comment": "appStatus expect: absent. 앱이 없으면(404) READY, 있으면 WAITING(삭제 진행 중). 이 모드는 commitSha를 보지 않고 refresh 어노테이션도 붙이지 않는다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "appStatus",
+          "appName": "{% $argoAppName %}",
+          "expect": "absent"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CheckAppRemoved"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "removeCheckCount": "{% $removeCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "IsAppRemoved"
+    },
+    "IsAppRemoved": {
+      "Type": "Choice",
+      "Comment": "30초 x 20회 = 최대 10분 대기",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.state = 'READY' %}",
+          "Next": "EventEnded"
+        },
+        {
+          "Condition": "{% $states.input.state = 'WAITING' and $removeCheckCount < 20 %}",
+          "Next": "WaitAppRemoved"
+        }
+      ],
+      "Default": "AppRemoveTimedOut"
+    },
+    "AppRemoveTimedOut": {
+      "Type": "Fail",
+      "Error": "AppRemoveTimedOut",
+      "Cause": "{% 'IsAppRemoved: 앱 ' & $argoAppName & ' 상태 ' & $states.input.state & ' (' & $states.input.detail & '), 확인 ' & $removeCheckCount & '회 (10분 초과)' %}"
+    },
+    "GitOpsFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "EventEnded": {
+      "Type": "Succeed",
+      "Comment": "S3 live 폴더와 KVS 키(active: false)는 남긴다. 라우터가 404를 내므로 보이지 않는다. TODO(미정): 보관·정리 정책"
+    }
+  }
+}

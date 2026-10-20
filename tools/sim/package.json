@@ -1,0 +1,14 @@
+{
+  "name": "tetra-ops-workflows-sim",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WF1-2·WF2-1·WF2-2·WF4 상태 머신의 JSONata 식과 상태 전이를 AWS 없이 시뮬레이션",
+  "scripts": {
+    "sim:wf12": "node sim_wf12.js",
+    "sim:wf24": "node sim_wf24.js",
+    "test": "node sim_wf12.js && node sim_wf24.js"
+  },
+  "dependencies": {
+    "jsonata": "2.0.6"
+  }
+}

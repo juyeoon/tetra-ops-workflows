@@ -1,0 +1,9 @@
+# Lambda 배포 의존성. 실제 목록·버전은 레이어별 파일에 두고 scripts/build_layers.sh가 Linux용 휠로 레이어 zip을 만든다
+# 패키징: 함수 zip은 코드 파일 하나(Terraform archive_file), 의존성은 레이어 2개(10-19 결정, terraform/CLAUDE.md 5장)
+# check_tenant_endpoint.py, check_event_endpoint.py, request_tenant_certificate.py, copy_event_template.py, write_event_json.py는 추가 의존성 없음
+
+# gitops_tenant.py (tetra-dev-wf-gitops) → 레이어 tetra-{env}-wf-gitops-deps
+-r layers/gitops-deps.txt
+
+# put_event_kvs.py (tetra-dev-wf-kvs) → 레이어 tetra-{env}-wf-kvs-deps. 다른 Lambda에는 넣지 않는다
+-r layers/kvs-deps.txt
