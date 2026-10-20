@@ -1,0 +1,487 @@
+{
+  "Comment": "WF1-2 승인 후 이벤트 등록 (실행 이름 approve-{event_id}). 템플릿 복사·배너 복사·GitOps(이벤트 파일) → event.json → KVS 등록(active: false) → 스케줄 3개. 결과는 EventBridge 기본 이벤트(Execution Status Change)로만 나간다",
+  "QueryLanguage": "JSONata",
+  "TimeoutSeconds": 1800,
+  "StartAt": "Init",
+  "States": {
+    "Init": {
+      "Type": "Pass",
+      "Comment": "입력은 여기서만 읽는다. 자리표시자는 배포 때 환경별 값으로 치환된다. 입력이 틀려도 여기서 실패하지 않도록 문자열 값은 '' & 로 만들고 파생 값은 형식이 맞을 때만 계산한다. inputErrors는 형식이 틀린 입력 키 목록(쉼표 구분, 모두 맞으면 빈 문자열)이고 ValidateInput이 이것으로 분기한다. 배너 확장자 규칙(마지막 경로 조각이 이름.확장자, 확장자는 영문·숫자)은 write_event_json.py의 BANNER_PATH_PATTERN과 같다",
+      "Assign": {
+        "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $nonEmpty := function($v) { $str($v) ? $length($trim($v)) > 0 : false }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $dt := /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$/; $id := $in.event_id; $lc := $in.layout_config; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', $nonEmpty($in.template_file_path) ? '' : 'template_file_path', $like($in.banner_image_path, /^(.*\\/)?[^\\/]+\\.[A-Za-z0-9]+$/) ? '' : 'banner_image_path', $in.traffic_plan_code in ['S', 'M', 'L', 'XL'] ? '' : 'traffic_plan_code', $like($in.hosting_start_at, $dt) ? '' : 'hosting_start_at', $like($in.start_at, $dt) ? '' : 'start_at', $like($in.end_at, $dt) ? '' : 'end_at', $like($in.hosting_end_at, $dt) ? '' : 'hosting_end_at', $nonEmpty($in.name) ? '' : 'name', $nonEmpty($in.endpoint_url) ? '' : 'endpoint_url', ($str($lc) ? $length($trim($lc)) > 0 : ($type($lc) = 'object' ? $count($keys($lc)) > 0 : false)) ? '' : 'layout_config' ]; '' & $join($bad[$ != ''], ', ') ) %}",
+        "tenantId": "{% '' & $states.input.tenant_id %}",
+        "eventId": "{% $type($states.input.event_id) = 'number' ? $states.input.event_id : null %}",
+        "slug": "{% '' & $states.input.slug %}",
+        "templateFilePath": "{% '' & $states.input.template_file_path %}",
+        "bannerImagePath": "{% '' & $states.input.banner_image_path %}",
+        "bannerExt": "{% ( $p := $states.input.banner_image_path; $type($p) = 'string' ? ($contains($p, /^(.*\\/)?[^\\/]+\\.[A-Za-z0-9]+$/) ? $match($p, /\\.([A-Za-z0-9]+)$/).groups[0] : '') : '' ) %}",
+        "trafficPlan": "{% '' & $states.input.traffic_plan_code %}",
+        "hostingStartAt": "{% '' & $states.input.hosting_start_at %}",
+        "startAt": "{% '' & $states.input.start_at %}",
+        "endAt": "{% '' & $states.input.end_at %}",
+        "hostingEndAt": "{% '' & $states.input.hosting_end_at %}",
+        "eventOpenScheduleAt": "{% ( $s := $states.input.start_at; ($type($s) = 'string' ? $contains($s, /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$/) : false) ? $fromMillis($toMillis($s & '+09:00') - 5400000, '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]', '+0900') : '' ) %}",
+        "eventName": "{% '' & $states.input.name %}",
+        "endpointUrl": "{% '' & $states.input.endpoint_url %}",
+        "layoutConfig": "{% $exists($states.input.layout_config) ? $states.input.layout_config : null %}",
+        "storageBucketName": "{% 'tetra-storage-${env}-' & $states.input.tenant_id %}",
+        "templateBucketName": "tetra-templates-${env}",
+        "liveFolder": "{% 'events/live/' & $states.input.event_id & '/' %}",
+        "kvsKey": "{% $states.input.slug & '.' & $states.input.tenant_id %}",
+        "opsValuesFilePath": "{% 'events/${env}/' & $states.input.event_id & '.yaml' %}",
+        "argoAppSetName": "events",
+        "argoAppName": "{% 'event-' & $states.input.event_id %}",
+        "scheduleGroup": "${schedule_group}",
+        "schedulerRoleArn": "${scheduler_role_arn}",
+        "schedulerDlqArn": "${scheduler_dlq_arn}",
+        "hostingStartSfnArn": "${hosting_start_sfn_arn}",
+        "eventOpenSfnArn": "${event_open_sfn_arn}",
+        "eventEndSfnArn": "${event_end_sfn_arn}",
+        "copyTemplateLambdaArn": "${copy_template_lambda_arn}",
+        "eventJsonLambdaArn": "${event_json_lambda_arn}",
+        "kvsLambdaArn": "${kvs_lambda_arn}",
+        "gitopsLambdaArn": "${gitops_lambda_arn}"
+      },
+      "Next": "ValidateInput"
+    },
+    "ValidateInput": {
+      "Type": "Choice",
+      "Comment": "tenant_id 소문자·숫자 12자, event_id 양의 정수, slug 소문자·숫자 8자, template_file_path·name·endpoint_url·layout_config 비어 있지 않음, banner_image_path 파일명에 확장자, traffic_plan_code S/M/L/XL, 일시 4개 YYYY-MM-DDTHH:mm:ss(KST, 오프셋 없음). 검사식은 Init의 inputErrors 한곳에 둔다. layout 내용은 event-json Lambda가 프런트 parseLayout 기준으로 검증한다",
+      "Choices": [
+        {
+          "Condition": "{% $inputErrors = '' %}",
+          "Next": "PrepareEventAssets"
+        }
+      ],
+      "Default": "InvalidInput"
+    },
+    "InvalidInput": {
+      "Type": "Fail",
+      "Error": "InvalidInput",
+      "Cause": "{% 'ValidateInput: 형식이 틀린 입력 키: ' & $inputErrors %}"
+    },
+    "PrepareEventAssets": {
+      "Type": "Parallel",
+      "Comment": "서로 의존하지 않는 작업 3개를 동시에. [0] 템플릿 복사, [1] 배너 복사, [2] GitOps(이벤트 파일). GitOps는 S3와 무관하고, 그동안 KVS가 없거나 active: false라 사용자는 아무것도 볼 수 없으므로 순서가 필요 없다. 결과 배열은 뒤에서 쓰지 않는다. 브랜치를 추가하면 뒤에 붙인다. 브랜치 안에서는 바깥 변수를 바꿀 수 없어 branchFailedState를 쓴다",
+      "Branches": [
+        {
+          "StartAt": "CopyEventTemplate",
+          "States": {
+            "CopyEventTemplate": {
+              "Type": "Task",
+              "Comment": "템플릿 버킷 {template_file_path} 아래 앱 빌드를 events/live/{event_id}/ 로 복사(객체 여러 개라 Lambda). 덮어쓰기라 재실행해도 같다. 원본이 0개면 TemplateEmpty",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $copyTemplateLambdaArn %}",
+                "Payload": {
+                  "action": "copy",
+                  "sourceBucket": "{% $templateBucketName %}",
+                  "sourcePrefix": "{% $templateFilePath %}",
+                  "destBucket": "{% $storageBucketName %}",
+                  "destPrefix": "{% $liveFolder %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CopyEventTemplate"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "TemplateCopyFailed"
+                }
+              ],
+              "Output": "{% $states.result.Payload %}",
+              "End": true
+            },
+            "TemplateCopyFailed": {
+              "Type": "Fail",
+              "Error": "{% $states.input.Error %}",
+              "Cause": "{% $branchFailedState & ': ' & $states.input.Cause %}"
+            }
+          }
+        },
+        {
+          "StartAt": "CopyEventBanner",
+          "States": {
+            "CopyEventBanner": {
+              "Type": "Task",
+              "Comment": "assets/banners/{event_id}/banner.{ext} → events/live/{event_id}/banner.{ext}. 오리진 경로가 /events/live라 원본은 CloudFront로 보이지 않는다. 메타데이터는 원본 그대로(MetadataDirective 기본 COPY). 덮어쓰기라 재실행해도 같다",
+              "Resource": "arn:aws:states:::aws-sdk:s3:copyObject",
+              "Arguments": {
+                "Bucket": "{% $storageBucketName %}",
+                "CopySource": "{% $storageBucketName & '/' & $bannerImagePath %}",
+                "Key": "{% $liveFolder & 'banner.' & $bannerExt %}"
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CopyEventBanner"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "BannerCopyFailed"
+                }
+              ],
+              "Output": {},
+              "End": true
+            },
+            "BannerCopyFailed": {
+              "Type": "Fail",
+              "Error": "{% $states.input.Error %}",
+              "Cause": "{% $branchFailedState & ': ' & $states.input.Cause %}"
+            }
+          }
+        },
+        {
+          "StartAt": "CommitEventValues",
+          "States": {
+            "CommitEventValues": {
+              "Type": "Task",
+              "Comment": "ops-values에 events/{env}/{event_id}.yaml 커밋(Lambda tetra-dev-wf-gitops, VPC 안). fields는 Lambda가 키 순서대로 YAML로 만든다. scaledUp: false라 API·Redis는 0개로 만들어진다. stockLoadRun·aggregateRun은 넣지 않는다(재실행 때 WF2-2·WF4가 넣음). 내용이 같으면 커밋하지 않고 그 파일의 마지막 커밋 SHA를 돌려준다",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $gitopsLambdaArn %}",
+                "Payload": {
+                  "action": "commit",
+                  "filePath": "{% $opsValuesFilePath %}",
+                  "fields": {
+                    "eventId": "{% $eventId %}",
+                    "tenantId": "{% $tenantId %}",
+                    "slug": "{% $slug %}",
+                    "trafficPlan": "{% $trafficPlan %}",
+                    "scaledUp": false,
+                    "stockLoad": false,
+                    "aggregate": false,
+                    "frozen": false
+                  },
+                  "commitMessage": "{% 'wf1-2: register event ' & $eventId %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CommitEventValues"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "GitOpsFailed"
+                }
+              ],
+              "Assign": {
+                "commitSha": "{% $states.result.Payload.commitSha %}"
+              },
+              "Next": "RefreshEventsAppSet"
+            },
+            "RefreshEventsAppSet": {
+              "Type": "Task",
+              "Comment": "webhook 대신 ApplicationSet argocd/events에 refresh 어노테이션을 걸어 새 이벤트 앱이 바로 생기게 한다(신호가 없어도 ArgoCD가 60초마다 확인)",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $gitopsLambdaArn %}",
+                "Payload": {
+                  "action": "refreshAppSet",
+                  "appSetName": "{% $argoAppSetName %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "RefreshEventsAppSet"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "GitOpsFailed"
+                }
+              ],
+              "Assign": {
+                "appCheckCount": 0
+              },
+              "Next": "WaitEventAppSync"
+            },
+            "WaitEventAppSync": {
+              "Type": "Wait",
+              "Seconds": 30,
+              "Next": "CheckEventAppStatus"
+            },
+            "CheckEventAppStatus": {
+              "Type": "Task",
+              "Comment": "Application argocd/{argoAppName} 조회. READY = Synced + Healthy + 반영 커밋이 commitSha 포함, DEGRADED = Health Degraded, 그 밖은 WAITING(앱이 있으면 Lambda가 refresh도 건다). TODO(미정): 앱 이름(인프라 확인, 가정 event-{event_id})과 이벤트 리소스가 들어갈 Namespace",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $gitopsLambdaArn %}",
+                "Payload": {
+                  "action": "appStatus",
+                  "appName": "{% $argoAppName %}",
+                  "commitSha": "{% $commitSha %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CheckEventAppStatus"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "GitOpsFailed"
+                }
+              ],
+              "Assign": {
+                "appCheckCount": "{% $appCheckCount + 1 %}"
+              },
+              "Output": "{% $states.result.Payload %}",
+              "Next": "IsEventAppReady"
+            },
+            "IsEventAppReady": {
+              "Type": "Choice",
+              "Comment": "30초 x 20회 = 최대 10분 대기. 앱이 scaledUp: false로 만들어지므로 Synced + Healthy를 기대한다. DEGRADED는 기다려도 바뀌지 않으므로 바로 실패",
+              "Choices": [
+                {
+                  "Condition": "{% $states.input.state = 'READY' %}",
+                  "Next": "EventAppReady"
+                },
+                {
+                  "Condition": "{% $states.input.state = 'DEGRADED' %}",
+                  "Next": "EventAppDegraded"
+                },
+                {
+                  "Condition": "{% $states.input.state = 'WAITING' and $appCheckCount < 20 %}",
+                  "Next": "WaitEventAppSync"
+                }
+              ],
+              "Default": "EventAppSyncTimedOut"
+            },
+            "EventAppReady": {
+              "Type": "Succeed"
+            },
+            "GitOpsFailed": {
+              "Type": "Fail",
+              "Error": "{% $states.input.Error %}",
+              "Cause": "{% $branchFailedState & ': ' & $states.input.Cause %}"
+            },
+            "EventAppDegraded": {
+              "Type": "Fail",
+              "Error": "EventAppDegraded",
+              "Cause": "{% 'IsEventAppReady: 앱 ' & $argoAppName & ' Degraded, ' & $states.input.detail & ', 확인 ' & $appCheckCount & '회' %}"
+            },
+            "EventAppSyncTimedOut": {
+              "Type": "Fail",
+              "Error": "EventAppSyncTimedOut",
+              "Cause": "{% 'IsEventAppReady: 앱 ' & $argoAppName & ' 상태 ' & $states.input.state & ' (' & $states.input.detail & '), 확인 ' & $appCheckCount & '회 (10분 초과)' %}"
+            }
+          }
+        }
+      ],
+      "Output": {},
+      "Next": "WriteEventJson"
+    },
+    "WriteEventJson": {
+      "Type": "Task",
+      "Comment": "events/live/{event_id}/event.json 생성·업로드(Lambda tetra-dev-wf-event-json). 템플릿 복사가 끝난 뒤에 쓴다(가이드 순서). 입력 형식·layout 검증 실패는 InvalidEventData라 재시도하지 않는다. 같은 키에 덮어쓰므로 재실행해도 같다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $eventJsonLambdaArn %}",
+        "Payload": {
+          "action": "write",
+          "bucket": "{% $storageBucketName %}",
+          "key": "{% $liveFolder & 'event.json' %}",
+          "eventId": "{% $eventId %}",
+          "name": "{% $eventName %}",
+          "startAt": "{% $startAt %}",
+          "endAt": "{% $endAt %}",
+          "bannerImagePath": "{% $bannerImagePath %}",
+          "endpointUrl": "{% $endpointUrl %}",
+          "layoutConfig": "{% $layoutConfig %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "WriteEventJson"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "EventJsonFailed"
+        }
+      ],
+      "Output": "{% $states.result.Payload %}",
+      "Next": "PutEventKvs"
+    },
+    "EventJsonFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "PutEventKvs": {
+      "Type": "Task",
+      "Comment": "KVS {slug}.{tenant_id}에 init(Lambda tetra-dev-wf-kvs). 키가 없으면 {eventId, active: false, entryOpen: false}, 같은 eventId가 있으면 그대로(재실행이 열린 이벤트를 닫지 않게), 다른 eventId면 KvsKeyConflict. 파일이 모두 올라간 뒤에 쓴다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $kvsLambdaArn %}",
+        "Payload": {
+          "action": "init",
+          "key": "{% $kvsKey %}",
+          "eventId": "{% $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "PutEventKvs"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "KvsFailed"
+        }
+      ],
+      "Output": "{% $states.result.Payload %}",
+      "Next": "CreateSchedules"
+    },
+    "KvsFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "CreateSchedules": {
+      "Type": "Map",
+      "Comment": "이후 단계 스케줄 3개. hosting-start = hosting_start_at → WF2-1, event-open = start_at − 90분(Init의 eventOpenScheduleAt) → WF2-2, event-end = hosting_end_at → WF4. 항목 안에서는 바깥 변수를 바꿀 수 없어 branchFailedState를 쓴다",
+      "Items": "{% [ { 'name': 'hosting-start-' & $eventId, 'at': $hostingStartAt, 'target': $hostingStartSfnArn }, { 'name': 'event-open-' & $eventId, 'at': $eventOpenScheduleAt, 'target': $eventOpenSfnArn }, { 'name': 'event-end-' & $eventId, 'at': $hostingEndAt, 'target': $eventEndSfnArn } ] %}",
+      "ItemProcessor": {
+        "ProcessorConfig": {
+          "Mode": "INLINE"
+        },
+        "StartAt": "CreateEventSchedule",
+        "States": {
+          "CreateEventSchedule": {
+            "Type": "Task",
+            "Comment": "at() 시각은 Asia/Seoul로 해석. 실행 후 스케줄 자동 삭제. 이미 있으면(재실행) ConflictException을 성공으로 본다(에러 이름은 첫 실행 때 확인). 시각이 지나서 나는 ValidationException은 실패. Target Input은 문자열이어야 해서 $string(). 스케줄러가 상태 머신을 끝내 시작하지 못하면 1시간·20회 재시도 뒤 DLQ에 기록이 남는다(기본값 24시간·185회는 시각이 중요한 작업에 너무 김). TODO(미정): WF2·WF4가 더 필요한 값은 그 상태 머신이 정할 때 늘린다",
+            "Resource": "arn:aws:states:::aws-sdk:scheduler:createSchedule",
+            "Arguments": {
+              "Name": "{% $states.input.name %}",
+              "GroupName": "{% $scheduleGroup %}",
+              "ScheduleExpression": "{% 'at(' & $states.input.at & ')' %}",
+              "ScheduleExpressionTimezone": "Asia/Seoul",
+              "FlexibleTimeWindow": {
+                "Mode": "OFF"
+              },
+              "ActionAfterCompletion": "DELETE",
+              "Target": {
+                "Arn": "{% $states.input.target %}",
+                "RoleArn": "{% $schedulerRoleArn %}",
+                "Input": "{% $string({ 'tenant_id': $tenantId, 'event_id': $eventId, 'slug': $slug }) %}",
+                "DeadLetterConfig": {
+                  "Arn": "{% $schedulerDlqArn %}"
+                },
+                "RetryPolicy": {
+                  "MaximumEventAgeInSeconds": 3600,
+                  "MaximumRetryAttempts": 20
+                }
+              }
+            },
+            "Catch": [
+              {
+                "ErrorEquals": ["Scheduler.ConflictException"],
+                "Next": "ScheduleAlreadyExists"
+              },
+              {
+                "ErrorEquals": ["States.ALL"],
+                "Assign": {
+                  "branchFailedState": "{% 'CreateEventSchedule(' & $states.input.name & ')' %}"
+                },
+                "Output": "{% $states.errorOutput %}",
+                "Next": "ScheduleFailed"
+              }
+            ],
+            "Output": {},
+            "End": true
+          },
+          "ScheduleAlreadyExists": {
+            "Type": "Succeed"
+          },
+          "ScheduleFailed": {
+            "Type": "Fail",
+            "Error": "{% $states.input.Error %}",
+            "Cause": "{% $branchFailedState & ': ' & $states.input.Cause %}"
+          }
+        }
+      },
+      "Output": {},
+      "Next": "EventRegistered"
+    },
+    "EventRegistered": {
+      "Type": "Succeed"
+    }
+  }
+}

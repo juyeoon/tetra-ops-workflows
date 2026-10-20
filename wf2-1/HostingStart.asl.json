@@ -1,0 +1,167 @@
+{
+  "Comment": "WF2-1 호스팅 시작. hosting_start_at에 EventBridge Scheduler(WF1-2가 만든 hosting-start-{event_id})가 시작한다. KVS active: true → 대기방 페이지(event.json)가 CloudFront로 열렸는지 확인. 실패해도 KVS를 되돌리지 않는다(운영자 판단). 결과는 EventBridge 기본 이벤트로만 나가고, Console 리스너가 stateMachineArn과 detail.input.event_id로 hosting DEPLOYED → HOSTING / HOSTING_FAILED를 기록한다",
+  "QueryLanguage": "JSONata",
+  "TimeoutSeconds": 900,
+  "StartAt": "Init",
+  "States": {
+    "Init": {
+      "Type": "Pass",
+      "Comment": "입력({tenant_id, event_id, slug}, 스케줄 Target Input)은 여기서만 읽는다. inputErrors는 형식이 틀린 입력 키 목록(모두 맞으면 빈 문자열). 다른 흐름용 선택 키(stock_load_run 등)는 보지 않는다",
+      "Assign": {
+        "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $id := $in.event_id; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug' ]; '' & $join($bad[$ != ''], ', ') ) %}",
+        "eventId": "{% $type($states.input.event_id) = 'number' ? $states.input.event_id : null %}",
+        "kvsKey": "{% $states.input.slug & '.' & $states.input.tenant_id %}",
+        "pageUrl": "{% 'https://' & $states.input.slug & '.' & $states.input.tenant_id & '.${platform_domain}/event.json' %}",
+        "kvsLambdaArn": "${kvs_lambda_arn}",
+        "eventCheckLambdaArn": "${event_check_lambda_arn}"
+      },
+      "Next": "ValidateInput"
+    },
+    "ValidateInput": {
+      "Type": "Choice",
+      "Comment": "tenant_id 소문자·숫자 12자, event_id 양의 정수, slug 소문자·숫자 8자. 검사식은 Init의 inputErrors 한곳에 둔다(WF1-2와 같은 방식)",
+      "Choices": [
+        {
+          "Condition": "{% $inputErrors = '' %}",
+          "Next": "OpenHosting"
+        }
+      ],
+      "Default": "InvalidInput"
+    },
+    "InvalidInput": {
+      "Type": "Fail",
+      "Error": "InvalidInput",
+      "Cause": "{% 'ValidateInput: 형식이 틀린 입력 키: ' & $inputErrors %}"
+    },
+    "OpenHosting": {
+      "Type": "Task",
+      "Comment": "KVS {slug}.{tenant_id}에 patch active: true(Lambda tetra-dev-wf-kvs). entryOpen은 그대로 둔다(WF2-2가 먼저 실행됐어도 지우지 않게). 키가 없으면(WF1-2가 안 끝남) KvsKeyNotFound로 바로 실패. 같은 값이면 같은 결과라 재실행·스케줄러 중복 실행에 안전",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $kvsLambdaArn %}",
+        "Payload": {
+          "action": "patch",
+          "key": "{% $kvsKey %}",
+          "eventId": "{% $eventId %}",
+          "active": true
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "OpenHosting"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "KvsFailed"
+        }
+      ],
+      "Assign": {
+        "pageCheckCount": 0
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "WaitPageOpen"
+    },
+    "KvsFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "WaitPageOpen": {
+      "Type": "Wait",
+      "Comment": "KVS 변경은 엣지에 수 초 뒤 반영된다",
+      "Seconds": 10,
+      "Next": "CheckPageOpen"
+    },
+    "CheckPageOpen": {
+      "Type": "Task",
+      "Comment": "GET {이벤트 주소}/event.json(Lambda tetra-dev-wf-event-check, mode page). 200 + eventId 같음 READY, 404(엣지 반영 전)·그 밖 WAITING, 200인데 eventId 다름 FAILED(KVS 값 또는 live 폴더 오류)",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $eventCheckLambdaArn %}",
+        "Payload": {
+          "action": "check",
+          "mode": "page",
+          "url": "{% $pageUrl %}",
+          "eventId": "{% $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CheckPageOpen"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "EventCheckFailed"
+        }
+      ],
+      "Assign": {
+        "pageCheckCount": "{% $pageCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "IsPageOpen"
+    },
+    "EventCheckFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "IsPageOpen": {
+      "Type": "Choice",
+      "Comment": "10초 x 18회 = 최대 3분 대기. FAILED는 기다려도 바뀌지 않으므로 바로 실패",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.state = 'READY' %}",
+          "Next": "HostingStarted"
+        },
+        {
+          "Condition": "{% $states.input.state = 'FAILED' %}",
+          "Next": "PageCheckFailed"
+        },
+        {
+          "Condition": "{% $states.input.state = 'WAITING' and $pageCheckCount < 18 %}",
+          "Next": "WaitPageOpen"
+        }
+      ],
+      "Default": "PageOpenTimedOut"
+    },
+    "HostingStarted": {
+      "Type": "Succeed"
+    },
+    "PageCheckFailed": {
+      "Type": "Fail",
+      "Error": "EndpointCheckFailed",
+      "Cause": "{% 'IsPageOpen: ' & $pageUrl & ' 응답 ' & $string($states.input.status) & ', ' & $states.input.detail & ', 확인 ' & $pageCheckCount & '회' %}"
+    },
+    "PageOpenTimedOut": {
+      "Type": "Fail",
+      "Error": "PageOpenTimedOut",
+      "Cause": "{% 'IsPageOpen: ' & $pageUrl & ' 마지막 ' & $string($states.input.status) & ', ' & $states.input.detail & ', 확인 ' & $pageCheckCount & '회 (3분 초과)' %}"
+    }
+  }
+}

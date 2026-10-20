@@ -1,0 +1,15 @@
+{
+  "tenant_id": "k7f2m9qx4b1t",
+  "event_id": 1043,
+  "slug": "a8k2m9x3",
+  "template_file_path": "apps/coupon/",
+  "banner_image_path": "assets/banners/1043/banner.png",
+  "traffic_plan_code": "L",
+  "hosting_start_at": "2026-10-31T10:00:00",
+  "start_at": "2026-11-01T10:00:00",
+  "end_at": "2026-11-01T12:00:00",
+  "hosting_end_at": "2026-11-02T10:00:00",
+  "name": "추석맞이 전상품 쿠폰 발급",
+  "endpoint_url": "https://www.a-corp.com/event",
+  "layout_config": "{\"title\":{\"h\":\"CENTER\",\"v\":\"TOP\"},\"banner\":{\"h\":\"CENTER\",\"v\":\"TOP\"},\"couponList\":{\"h\":\"CENTER\",\"v\":\"MIDDLE\"},\"issueButton\":{\"h\":\"CENTER\",\"v\":\"BOTTOM\"},\"theme\":\"WHITE\"}"
+}

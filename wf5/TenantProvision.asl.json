@@ -1,0 +1,786 @@
+{
+  "Comment": "WF5 테넌트 환경 준비 (실행 이름 tenant-{tenant_id}). 버킷 2개·인증서·GitOps(Namespace) → distribution tenant → 콘텐츠 버킷 정책(OAC) → Route 53 와일드카드 → 외부 확인. 결과는 EventBridge 기본 이벤트(Execution Status Change)로만 나간다",
+  "QueryLanguage": "JSONata",
+  "TimeoutSeconds": 3600,
+  "StartAt": "Init",
+  "States": {
+    "Init": {
+      "Type": "Pass",
+      "Comment": "입력은 여기서만 읽는다. API 입력 {tenant_id, root_domain, env} 중 tenant_id만 쓴다(root_domain은 테넌트 회사 도메인이라 리소스 이름에 쓰지 않고, env는 배포 설정 ${env}를 쓴다). 자리표시자는 배포 때 환경별 값으로 치환된다. tenantId는 키가 없을 때도 ValidateInput에서 걸러지도록 문자열로 만든다",
+      "Assign": {
+        "tenantId": "{% '' & $states.input.tenant_id %}",
+        "storageBucketName": "{% 'tetra-storage-${env}-' & $states.input.tenant_id %}",
+        "auditBucketName": "{% 'tetra-audit-logs-${env}-' & $states.input.tenant_id %}",
+        "certDomainName": "{% '*.' & $states.input.tenant_id & '.${platform_domain}' %}",
+        "checkUrl": "{% 'https://check.' & $states.input.tenant_id & '.${platform_domain}/' %}",
+        "distributionTenantName": "{% 'tenant-' & $states.input.tenant_id %}",
+        "opsValuesFilePath": "{% 'tenants/${env}/' & $states.input.tenant_id & '.yaml' %}",
+        "argoAppSetName": "tenants",
+        "argoAppName": "{% 'tenant-' & $states.input.tenant_id %}",
+        "region": "{% $split($states.context.StateMachine.Id, ':')[3] %}",
+        "distributionId": "${distribution_id}",
+        "distributionArn": "${distribution_arn}",
+        "connectionGroupId": "${connection_group_id}",
+        "connectionGroupEndpoint": "${connection_group_endpoint}",
+        "hostedZoneId": "${hosted_zone_id}",
+        "certificateLambdaArn": "${certificate_lambda_arn}",
+        "gitopsLambdaArn": "${gitops_lambda_arn}",
+        "checkLambdaArn": "${check_lambda_arn}"
+      },
+      "Next": "ValidateInput"
+    },
+    "ValidateInput": {
+      "Type": "Choice",
+      "Comment": "tenant_id는 소문자·숫자 12자. 그대로 버킷 이름·도메인에 쓰므로 형식이 틀리면 리소스를 만들기 전에 끝낸다",
+      "Choices": [
+        {
+          "Condition": "{% $contains($tenantId, /^[a-z0-9]{12}$/) %}",
+          "Next": "PrepareTenantResources"
+        }
+      ],
+      "Default": "InvalidInput"
+    },
+    "InvalidInput": {
+      "Type": "Fail",
+      "Error": "InvalidInput",
+      "Cause": "{% 'ValidateInput: tenant_id는 소문자·숫자 12자여야 함 (받은 값: \"' & $tenantId & '\")' %}"
+    },
+    "PrepareTenantResources": {
+      "Type": "Parallel",
+      "Comment": "서로 의존하지 않는 작업 4개를 동시에. 결과 배열은 Branches 순서를 따른다: [0] 콘텐츠 버킷, [1] 로그 버킷, [2] 인증서({certificateArn, status}), [3] GitOps. 브랜치를 추가하면 뒤에 붙여 [2]가 바뀌지 않게 한다. 브랜치 안에서는 바깥 변수를 바꿀 수 없어 branchFailedState·requestedCertificateArn처럼 바깥과 다른 이름을 쓴다",
+      "Branches": [
+        {
+          "StartAt": "CreateBucket_Tenant_Storage",
+          "States": {
+            "CreateBucket_Tenant_Storage": {
+              "Type": "Task",
+              "Comment": "이미 내 버킷이면(재실행) 성공으로 보고 다음 설정으로. 에러 이름은 첫 실행 때 확인",
+              "Resource": "arn:aws:states:::aws-sdk:s3:createBucket",
+              "Arguments": {
+                "Bucket": "{% $storageBucketName %}",
+                "CreateBucketConfiguration": {
+                  "LocationConstraint": "{% $region %}"
+                }
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["S3.BucketAlreadyOwnedByYouException"],
+                  "Next": "BlockPublicAccess_Tenant_Storage"
+                },
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CreateBucket_Tenant_Storage"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "StorageFailed"
+                }
+              ],
+              "Next": "BlockPublicAccess_Tenant_Storage"
+            },
+            "BlockPublicAccess_Tenant_Storage": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:s3:putPublicAccessBlock",
+              "Arguments": {
+                "Bucket": "{% $storageBucketName %}",
+                "PublicAccessBlockConfiguration": {
+                  "BlockPublicAcls": true,
+                  "IgnorePublicAcls": true,
+                  "BlockPublicPolicy": true,
+                  "RestrictPublicBuckets": true
+                }
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "BlockPublicAccess_Tenant_Storage"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "StorageFailed"
+                }
+              ],
+              "Next": "Encrypt_Tenant_Storage"
+            },
+            "Encrypt_Tenant_Storage": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:s3:putBucketEncryption",
+              "Arguments": {
+                "Bucket": "{% $storageBucketName %}",
+                "ServerSideEncryptionConfiguration": {
+                  "Rules": [
+                    {
+                      "ApplyServerSideEncryptionByDefault": {
+                        "SseAlgorithm": "AES256"
+                      }
+                    }
+                  ]
+                }
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "Encrypt_Tenant_Storage"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "StorageFailed"
+                }
+              ],
+              "End": true
+            },
+            "StorageFailed": {
+              "Type": "Fail",
+              "Error": "{% $states.input.Error %}",
+              "Cause": "{% $branchFailedState & ': ' & $states.input.Cause %}"
+            }
+          }
+        },
+        {
+          "StartAt": "CreateBucket_Tenant_AuditLogs",
+          "States": {
+            "CreateBucket_Tenant_AuditLogs": {
+              "Type": "Task",
+              "Comment": "이미 내 버킷이면(재실행) 성공으로 보고 다음 설정으로. 에러 이름은 첫 실행 때 확인",
+              "Resource": "arn:aws:states:::aws-sdk:s3:createBucket",
+              "Arguments": {
+                "Bucket": "{% $auditBucketName %}",
+                "CreateBucketConfiguration": {
+                  "LocationConstraint": "{% $region %}"
+                }
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["S3.BucketAlreadyOwnedByYouException"],
+                  "Next": "BlockPublicAccess_Tenant_AuditLogs"
+                },
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CreateBucket_Tenant_AuditLogs"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "AuditLogsFailed"
+                }
+              ],
+              "Next": "BlockPublicAccess_Tenant_AuditLogs"
+            },
+            "BlockPublicAccess_Tenant_AuditLogs": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:s3:putPublicAccessBlock",
+              "Arguments": {
+                "Bucket": "{% $auditBucketName %}",
+                "PublicAccessBlockConfiguration": {
+                  "BlockPublicAcls": true,
+                  "IgnorePublicAcls": true,
+                  "BlockPublicPolicy": true,
+                  "RestrictPublicBuckets": true
+                }
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "BlockPublicAccess_Tenant_AuditLogs"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "AuditLogsFailed"
+                }
+              ],
+              "Next": "Encrypt_Tenant_AuditLogs"
+            },
+            "Encrypt_Tenant_AuditLogs": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:s3:putBucketEncryption",
+              "Arguments": {
+                "Bucket": "{% $auditBucketName %}",
+                "ServerSideEncryptionConfiguration": {
+                  "Rules": [
+                    {
+                      "ApplyServerSideEncryptionByDefault": {
+                        "SseAlgorithm": "AES256"
+                      }
+                    }
+                  ]
+                }
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "Encrypt_Tenant_AuditLogs"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "AuditLogsFailed"
+                }
+              ],
+              "End": true
+            },
+            "AuditLogsFailed": {
+              "Type": "Fail",
+              "Error": "{% $states.input.Error %}",
+              "Cause": "{% $branchFailedState & ': ' & $states.input.Cause %}"
+            }
+          }
+        },
+        {
+          "StartAt": "RequestCertificate_Tenant",
+          "States": {
+            "RequestCertificate_Tenant": {
+              "Type": "Task",
+              "Comment": "CloudFront용 인증서는 us-east-1에 있어야 한다. SDK 통합은 상태 머신 리전(서울)만 호출하므로 Lambda tetra-dev-wf-certificate가 us-east-1 ACM 요청 + Route 53 검증 레코드 등록",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $certificateLambdaArn %}",
+                "Payload": {
+                  "action": "request",
+                  "tenantId": "{% $tenantId %}",
+                  "domainName": "{% $certDomainName %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "RequestCertificate_Tenant"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "CertificateFailed"
+                }
+              ],
+              "Assign": {
+                "requestedCertificateArn": "{% $states.result.Payload.certificateArn %}",
+                "certCheckCount": 0
+              },
+              "Next": "WaitCertificateValidation"
+            },
+            "WaitCertificateValidation": {
+              "Type": "Wait",
+              "Seconds": 30,
+              "Next": "CheckCertificateStatus"
+            },
+            "CheckCertificateStatus": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $certificateLambdaArn %}",
+                "Payload": {
+                  "action": "status",
+                  "certificateArn": "{% $requestedCertificateArn %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CheckCertificateStatus"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "CertificateFailed"
+                }
+              ],
+              "Assign": {
+                "certCheckCount": "{% $certCheckCount + 1 %}"
+              },
+              "Output": "{% $states.result.Payload %}",
+              "Next": "IsCertificateIssued"
+            },
+            "IsCertificateIssued": {
+              "Type": "Choice",
+              "Comment": "30초 x 40회 = 최대 20분 대기. 이 브랜치의 출력({certificateArn, status})이 Parallel 결과 [2]가 된다",
+              "Choices": [
+                {
+                  "Condition": "{% $states.input.status = 'ISSUED' %}",
+                  "Next": "CertificateIssued"
+                },
+                {
+                  "Condition": "{% $states.input.status = 'PENDING_VALIDATION' and $certCheckCount < 40 %}",
+                  "Next": "WaitCertificateValidation"
+                }
+              ],
+              "Default": "CertificateValidationFailed"
+            },
+            "CertificateIssued": {
+              "Type": "Succeed"
+            },
+            "CertificateFailed": {
+              "Type": "Fail",
+              "Error": "{% $states.input.Error %}",
+              "Cause": "{% $branchFailedState & ': ' & $states.input.Cause %}"
+            },
+            "CertificateValidationFailed": {
+              "Type": "Fail",
+              "Error": "CertificateValidationFailed",
+              "Cause": "{% 'IsCertificateIssued: 인증서 상태 ' & $states.input.status & ', 확인 ' & $certCheckCount & '회 (검증 실패 또는 20분 초과)' %}"
+            }
+          }
+        },
+        {
+          "StartAt": "CommitTenantValues",
+          "States": {
+            "CommitTenantValues": {
+              "Type": "Task",
+              "Comment": "ops-values에 tenants/{env}/{tenant_id}.yaml(tenantId 하나) 커밋. GitLab과 EKS API는 VPC 안에서만 닿아 Lambda tetra-dev-wf-gitops가 처리. Lambda는 테넌트 전용이 아니어서 파일 경로·필드·메시지를 여기서 채워 넘긴다(fields는 Lambda가 YAML로 만든다). 내용이 같으면 커밋하지 않고 그 파일의 마지막 커밋 SHA를 돌려준다",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $gitopsLambdaArn %}",
+                "Payload": {
+                  "action": "commit",
+                  "filePath": "{% $opsValuesFilePath %}",
+                  "fields": {
+                    "tenantId": "{% $tenantId %}"
+                  },
+                  "commitMessage": "{% 'wf5: provision tenant ' & $tenantId %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CommitTenantValues"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "GitOpsFailed"
+                }
+              ],
+              "Assign": {
+                "commitSha": "{% $states.result.Payload.commitSha %}"
+              },
+              "Next": "RefreshTenantsAppSet"
+            },
+            "RefreshTenantsAppSet": {
+              "Type": "Task",
+              "Comment": "webhook 대신 ApplicationSet argocd/tenants에 refresh 어노테이션을 걸어 새 앱 tenant-{tenant_id}가 바로 생기게 한다(신호가 없어도 ArgoCD가 60초마다 확인)",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $gitopsLambdaArn %}",
+                "Payload": {
+                  "action": "refreshAppSet",
+                  "appSetName": "{% $argoAppSetName %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "RefreshTenantsAppSet"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "GitOpsFailed"
+                }
+              ],
+              "Assign": {
+                "appCheckCount": 0
+              },
+              "Next": "WaitTenantAppSync"
+            },
+            "WaitTenantAppSync": {
+              "Type": "Wait",
+              "Seconds": 30,
+              "Next": "CheckTenantAppStatus"
+            },
+            "CheckTenantAppStatus": {
+              "Type": "Task",
+              "Comment": "Application argocd/tenant-{tenant_id} 조회. READY = Synced + Healthy + 반영 커밋이 commitSha 포함, DEGRADED = Health Degraded, 그 밖은 WAITING(앱이 있으면 Lambda가 refresh도 건다)",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "{% $gitopsLambdaArn %}",
+                "Payload": {
+                  "action": "appStatus",
+                  "appName": "{% $argoAppName %}",
+                  "commitSha": "{% $commitSha %}"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.TooManyRequestsException",
+                    "Lambda.SdkClientException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "CheckTenantAppStatus"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "GitOpsFailed"
+                }
+              ],
+              "Assign": {
+                "appCheckCount": "{% $appCheckCount + 1 %}"
+              },
+              "Output": "{% $states.result.Payload %}",
+              "Next": "IsTenantAppReady"
+            },
+            "IsTenantAppReady": {
+              "Type": "Choice",
+              "Comment": "30초 x 20회 = 최대 10분 대기. DEGRADED(Job 실패 등)는 기다려도 바뀌지 않으므로 바로 실패",
+              "Choices": [
+                {
+                  "Condition": "{% $states.input.state = 'READY' %}",
+                  "Next": "TenantAppReady"
+                },
+                {
+                  "Condition": "{% $states.input.state = 'DEGRADED' %}",
+                  "Next": "TenantAppDegraded"
+                },
+                {
+                  "Condition": "{% $states.input.state = 'WAITING' and $appCheckCount < 20 %}",
+                  "Next": "WaitTenantAppSync"
+                }
+              ],
+              "Default": "TenantAppSyncTimedOut"
+            },
+            "TenantAppReady": {
+              "Type": "Succeed"
+            },
+            "GitOpsFailed": {
+              "Type": "Fail",
+              "Error": "{% $states.input.Error %}",
+              "Cause": "{% $branchFailedState & ': ' & $states.input.Cause %}"
+            },
+            "TenantAppDegraded": {
+              "Type": "Fail",
+              "Error": "TenantAppDegraded",
+              "Cause": "{% 'IsTenantAppReady: 앱 ' & $argoAppName & ' Degraded, ' & $states.input.detail & ', 확인 ' & $appCheckCount & '회' %}"
+            },
+            "TenantAppSyncTimedOut": {
+              "Type": "Fail",
+              "Error": "TenantAppSyncTimedOut",
+              "Cause": "{% 'IsTenantAppReady: 앱 ' & $argoAppName & ' 상태 ' & $states.input.state & ' (' & $states.input.detail & '), 확인 ' & $appCheckCount & '회 (10분 초과)' %}"
+            }
+          }
+        }
+      ],
+      "Assign": {
+        "certificateArn": "{% $states.result[2].certificateArn %}"
+      },
+      "Next": "CreateDistributionTenant"
+    },
+    "CreateDistributionTenant": {
+      "Type": "Task",
+      "Comment": "공유 multi-tenant distribution 아래 테넌트별 distribution tenant. 도메인·인증서는 테넌트 것, 오리진은 파라미터 contentBucket으로 테넌트 콘텐츠 버킷 지정. 이미 있으면(재실행) GetExistingDistributionTenant로 이어서 쓴다",
+      "Resource": "arn:aws:states:::aws-sdk:cloudfront:createDistributionTenant",
+      "Arguments": {
+        "DistributionId": "{% $distributionId %}",
+        "Name": "{% $distributionTenantName %}",
+        "Domains": [
+          {
+            "Domain": "{% $certDomainName %}"
+          }
+        ],
+        "ConnectionGroupId": "{% $connectionGroupId %}",
+        "Customizations": {
+          "Certificate": {
+            "Arn": "{% $certificateArn %}"
+          }
+        },
+        "Parameters": [
+          {
+            "Name": "contentBucket",
+            "Value": "{% $storageBucketName %}"
+          }
+        ],
+        "Tags": {
+          "Items": [
+            {
+              "Key": "tenant_id",
+              "Value": "{% $tenantId %}"
+            }
+          ]
+        },
+        "Enabled": true
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["CloudFront.EntityAlreadyExistsException"],
+          "Next": "GetExistingDistributionTenant"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CreateDistributionTenant"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "DistributionFailed"
+        }
+      ],
+      "Assign": {
+        "distributionTenantId": "{% $states.result.DistributionTenant.Id %}",
+        "distCheckCount": 0
+      },
+      "Next": "WaitDistributionTenantDeployed"
+    },
+    "GetExistingDistributionTenant": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:cloudfront:getDistributionTenant",
+      "Arguments": {
+        "Identifier": "{% $distributionTenantName %}"
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "GetExistingDistributionTenant"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "DistributionFailed"
+        }
+      ],
+      "Assign": {
+        "distributionTenantId": "{% $states.result.DistributionTenant.Id %}",
+        "distCheckCount": 0
+      },
+      "Next": "WaitDistributionTenantDeployed"
+    },
+    "WaitDistributionTenantDeployed": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "CheckDistributionTenantStatus"
+    },
+    "CheckDistributionTenantStatus": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:cloudfront:getDistributionTenant",
+      "Arguments": {
+        "Identifier": "{% $distributionTenantId %}"
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CheckDistributionTenantStatus"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "DistributionFailed"
+        }
+      ],
+      "Assign": {
+        "distCheckCount": "{% $distCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.DistributionTenant %}",
+      "Next": "IsDistributionTenantDeployed"
+    },
+    "IsDistributionTenantDeployed": {
+      "Type": "Choice",
+      "Comment": "30초 x 40회 = 최대 20분 대기",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.Status = 'Deployed' %}",
+          "Next": "PutContentBucketPolicy"
+        },
+        {
+          "Condition": "{% $distCheckCount < 40 %}",
+          "Next": "WaitDistributionTenantDeployed"
+        }
+      ],
+      "Default": "DistributionDeployTimedOut"
+    },
+    "DistributionFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "DistributionDeployTimedOut": {
+      "Type": "Fail",
+      "Error": "DistributionDeployTimedOut",
+      "Cause": "{% 'IsDistributionTenantDeployed: 상태 ' & $states.input.Status & ', 확인 ' & $distCheckCount & '회 (20분 초과)' %}"
+    },
+    "PutContentBucketPolicy": {
+      "Type": "Task",
+      "Comment": "OAC: CloudFront만 events/live/* 를 읽게 한다(assets/ 배너 원본은 CloudFront도 못 읽음). Policy는 문자열이어야 해서 $string()으로 만든다. 덮어쓰기라 재실행해도 같다. TODO(미정): AWS:SourceArn이 부모 distribution인지 distribution tenant인지 PoC 확인. 지금은 부모 ARN",
+      "Resource": "arn:aws:states:::aws-sdk:s3:putBucketPolicy",
+      "Arguments": {
+        "Bucket": "{% $storageBucketName %}",
+        "Policy": "{% $string({ 'Version': '2012-10-17', 'Statement': [ { 'Sid': 'AllowCloudFrontOAC', 'Effect': 'Allow', 'Principal': { 'Service': 'cloudfront.amazonaws.com' }, 'Action': 's3:GetObject', 'Resource': 'arn:aws:s3:::' & $storageBucketName & '/events/live/*', 'Condition': { 'StringEquals': { 'AWS:SourceArn': $distributionArn } } } ] }) %}"
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "PutContentBucketPolicy"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "BucketPolicyFailed"
+        }
+      ],
+      "Next": "UpsertWildcardRecord"
+    },
+    "BucketPolicyFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "UpsertWildcardRecord": {
+      "Type": "Task",
+      "Comment": "*.{tenant_id}.${platform_domain} → connection group 라우팅 엔드포인트. UPSERT라 재실행해도 같다",
+      "Resource": "arn:aws:states:::aws-sdk:route53:changeResourceRecordSets",
+      "Arguments": {
+        "HostedZoneId": "{% $hostedZoneId %}",
+        "ChangeBatch": {
+          "Comment": "{% 'WF5 tenant wildcard for ' & $tenantId %}",
+          "Changes": [
+            {
+              "Action": "UPSERT",
+              "ResourceRecordSet": {
+                "Name": "{% $certDomainName %}",
+                "Type": "CNAME",
+                "TTL": 300,
+                "ResourceRecords": [
+                  {
+                    "Value": "{% $connectionGroupEndpoint %}"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "UpsertWildcardRecord"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "DnsFailed"
+        }
+      ],
+      "Assign": {
+        "endpointCheckCount": 0
+      },
+      "Next": "WaitTenantEndpoint"
+    },
+    "DnsFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "WaitTenantEndpoint": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "CheckTenantEndpoint"
+    },
+    "CheckTenantEndpoint": {
+      "Type": "Task",
+      "Comment": "https://check.{tenant_id}.${platform_domain}/ 에 GET. TLS 검증 성공 + 404(KVS에 키가 없어 router Function이 404)면 passed. DNS·연결·TLS 오류, 그 밖의 상태 코드는 passed=false로 돌아와 루프",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $checkLambdaArn %}",
+        "Payload": {
+          "action": "check",
+          "url": "{% $checkUrl %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CheckTenantEndpoint"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "EndpointCheckFailed"
+        }
+      ],
+      "Assign": {
+        "endpointCheckCount": "{% $endpointCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "IsTenantEndpointReady"
+    },
+    "IsTenantEndpointReady": {
+      "Type": "Choice",
+      "Comment": "30초 x 20회 = 최대 10분 대기",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.passed = true %}",
+          "Next": "TenantProvisioned"
+        },
+        {
+          "Condition": "{% $endpointCheckCount < 20 %}",
+          "Next": "WaitTenantEndpoint"
+        }
+      ],
+      "Default": "EndpointCheckTimedOut"
+    },
+    "EndpointCheckFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "EndpointCheckTimedOut": {
+      "Type": "Fail",
+      "Error": "EndpointCheckTimedOut",
+      "Cause": "{% 'IsTenantEndpointReady: ' & $checkUrl & ' 마지막 결과 ' & $states.input.detail & ', 확인 ' & $endpointCheckCount & '회 (10분 초과)' %}"
+    },
+    "TenantProvisioned": {
+      "Type": "Succeed"
+    }
+  }
+}

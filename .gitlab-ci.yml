@@ -1,0 +1,153 @@
+# tetra/ops/ops-workflows CI (지침: terraform/CLAUDE.md 7장)
+#
+# Runner는 그룹 Runner이고 tags로 고른다. AWS 자격 증명은 Runner EC2 인스턴스 프로파일(기본 자격 증명 체인)에서 받는다.
+#   general   (tetra-dev-runner-general)   ReadOnlyAccess + state 잠금 파일 쓰기: test, build, validate, MR plan
+#   protected (tetra-dev-runner-protected) 관리자, 보호 브랜치·태그 job만 받음:   main plan, apply
+# 이 구성에는 비밀값이 없다(CI 변수 없음). backend 값은 terraform/versions.tf에 있다.
+
+stages: [test, build, validate, plan, apply]
+
+# MR 이벤트, main push, main 수동 실행(web)만 파이프라인을 만든다(브랜치·MR 중복 파이프라인 방지)
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web")
+
+variables:
+  PYTHON_VERSION: "3.13"      # terraform 변수 python_runtime(python3.13)과 같게
+  LAMBDA_ARCHITECTURE: x86_64 # terraform 변수 lambda_architecture와 같게
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+# 문서(*.md)만 바뀌면 돌지 않는다
+.code_paths: &code_paths
+  - "**/*.asl.json"
+  - lambda/**/*
+  - terraform/**/*
+  - scripts/**/*
+  - tools/sim/**/*
+  - .gitlab-ci.yml
+
+.rules_mr_and_main: &rules_mr_and_main
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *code_paths
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      changes: *code_paths
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "web"
+
+.terraform:
+  image:
+    name: hashicorp/terraform:1.15.8 # 모든 스택 공통
+    entrypoint: [""]
+  before_script:
+    - cd terraform
+    - terraform version
+
+# ---------- test ----------
+
+test-lambda:
+  stage: test
+  tags: [general]
+  image: python:${PYTHON_VERSION}
+  <<: *rules_mr_and_main
+  script:
+    - python -m pip install --quiet -r lambda/requirements-dev.txt
+    - python -m unittest discover -s lambda/tests -v
+
+test-sim:
+  stage: test
+  tags: [general]
+  image: node:20
+  <<: *rules_mr_and_main
+  script:
+    - cd tools/sim
+    - npm ci --no-audit --no-fund
+    - npm test # sim_wf12.js, sim_wf24.js (values.example.json)
+
+# ---------- build ----------
+
+build-layers:
+  stage: build
+  tags: [general]
+  image: python:${PYTHON_VERSION}
+  <<: *rules_mr_and_main
+  script:
+    - bash scripts/build_layers.sh # build/layers/gitops-deps.zip, kvs-deps.zip (Linux 휠)
+  artifacts:
+    paths: [build/layers/]
+    expire_in: 1 week
+
+# ---------- validate ----------
+
+validate:
+  stage: validate
+  tags: [general]
+  extends: .terraform
+  <<: *rules_mr_and_main
+  needs: [build-layers] # 레이어 zip 해시(filebase64sha256)
+  script:
+    - terraform fmt -check -recursive
+    - terraform init -backend=false
+    - terraform validate
+
+# ---------- plan ----------
+
+# MR: 보여 주기용. 잠금을 잡고(general 역할이 .tflock을 쓸 수 있음) remote_state·data를 읽는다. 적용은 main의 protected job만
+plan-mr:
+  stage: plan
+  tags: [general]
+  extends: .terraform
+  needs: [build-layers, validate]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *code_paths
+  script:
+    - terraform init
+    - terraform plan -no-color | tee plan.txt
+  artifacts:
+    paths: [terraform/plan.txt]
+    expose_as: terraform plan
+    expire_in: 1 week
+
+# main: apply가 쓸 plan 파일을 만든다. 함수 zip(build/functions)도 apply에 그대로 넘겨 plan과 같은 내용을 적용한다
+plan-main:
+  stage: plan
+  tags: [protected]
+  extends: .terraform
+  needs: [build-layers, validate]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      changes: *code_paths
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "web"
+  script:
+    - terraform init
+    - terraform plan -out=plan.tfplan
+    - terraform show -no-color plan.tfplan > plan.txt
+  artifacts:
+    paths:
+      - terraform/plan.tfplan
+      - terraform/plan.txt
+      - build/functions/
+    expire_in: 1 week
+
+# ---------- apply ----------
+
+# 같은 파이프라인의 plan.tfplan만 적용한다(plan과 apply 사이에 내용이 바뀌지 않게). 레이어 zip도 같은 파이프라인 artifact
+apply:
+  stage: apply
+  tags: [protected]
+  extends: .terraform
+  needs: [build-layers, plan-main]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      changes: *code_paths
+      when: manual
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "web"
+      when: manual
+  environment:
+    name: dev
+  resource_group: workflows-dev # apply가 동시에 두 개 돌지 않게
+  script:
+    - terraform init
+    - terraform apply plan.tfplan

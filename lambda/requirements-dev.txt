@@ -1,0 +1,6 @@
+# 단위 테스트(lambda/tests) 실행용. 배포 패키지에는 넣지 않는다
+# botocore[crt]가 없으면 KVS 클라이언트가 엔드포인트를 정하는 단계(SigV4A)에서 실패해 test_put_event_kvs가 깨진다
+boto3
+botocore[crt]
+requests
+PyYAML

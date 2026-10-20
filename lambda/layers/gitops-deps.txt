@@ -1,0 +1,5 @@
+# 레이어 tetra-{env}-wf-gitops-deps: gitops_tenant.py(tetra-dev-wf-gitops) 의존성. scripts/build_layers.sh가 읽는다
+# boto3·botocore는 Lambda 런타임 기본 포함이라 넣지 않는다
+requests==2.34.2
+PyYAML==6.0.3
+kubernetes==37.0.1

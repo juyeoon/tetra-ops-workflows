@@ -1,0 +1,412 @@
+{
+  "Comment": "WF2-2 이벤트 준비. start_at − 90분에 EventBridge Scheduler(event-open-{event_id})가 시작한다. 이벤트 파일 scaledUp·stockLoad(+ frozen 해제) → ApplicationSet refresh → 앱 반영 대기(API·Redis 기동, 재고 Job 완료 포함) → KVS entryOpen: true → health 확인 → frozen: true. health가 실패하면 entryOpen을 되돌리고 원래 실패로 끝낸다. Console 리스너가 event SCHEDULED → OPEN / OPEN_FAILED를 기록한다",
+  "QueryLanguage": "JSONata",
+  "TimeoutSeconds": 3600,
+  "StartAt": "Init",
+  "States": {
+    "Init": {
+      "Type": "Pass",
+      "Comment": "입력({tenant_id, event_id, slug}, 재실행 때만 stock_load_run 2 이상)은 여기서만 읽는다. scaleUpSet은 이벤트 파일에서 바꿀 필드만 담는다. frozen: false는 동결 뒤 재실행이면 ArgoCD가 새 커밋을 반영하도록 넣는다(첫 실행에서는 이미 false라 바뀌지 않음). stockLoadRun은 입력에 있을 때만(없으면 차트 기본 1)",
+      "Assign": {
+        "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $id := $in.event_id; $run := $in.stock_load_run; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', ($exists($run) ? ($type($run) = 'number' ? ($run >= 2 and $run = $floor($run)) : false) : true) ? '' : 'stock_load_run' ]; '' & $join($bad[$ != ''], ', ') ) %}",
+        "eventId": "{% $type($states.input.event_id) = 'number' ? $states.input.event_id : null %}",
+        "kvsKey": "{% $states.input.slug & '.' & $states.input.tenant_id %}",
+        "healthUrl": "{% 'https://' & $states.input.slug & '.' & $states.input.tenant_id & '.${platform_domain}/api/issuance/health' %}",
+        "opsValuesFilePath": "{% 'events/${env}/' & $states.input.event_id & '.yaml' %}",
+        "argoAppSetName": "events",
+        "argoAppName": "{% 'event-' & $states.input.event_id %}",
+        "scaleUpSet": "{% ( $r := $states.input.stock_load_run; $merge([{ 'scaledUp': true, 'stockLoad': true, 'frozen': false }, $type($r) = 'number' ? { 'stockLoadRun': $r } : {}]) ) %}",
+        "kvsLambdaArn": "${kvs_lambda_arn}",
+        "gitopsLambdaArn": "${gitops_lambda_arn}",
+        "eventCheckLambdaArn": "${event_check_lambda_arn}"
+      },
+      "Next": "ValidateInput"
+    },
+    "ValidateInput": {
+      "Type": "Choice",
+      "Comment": "tenant_id 12자, event_id 양의 정수, slug 8자, stock_load_run은 있으면 2 이상 정수. 검사식은 Init의 inputErrors 한곳에 둔다",
+      "Choices": [
+        {
+          "Condition": "{% $inputErrors = '' %}",
+          "Next": "ScaleUpEvent"
+        }
+      ],
+      "Default": "InvalidInput"
+    },
+    "InvalidInput": {
+      "Type": "Fail",
+      "Error": "InvalidInput",
+      "Cause": "{% 'ValidateInput: 형식이 틀린 입력 키: ' & $inputErrors %}"
+    },
+    "ScaleUpEvent": {
+      "Type": "Task",
+      "Comment": "이벤트 파일 events/{env}/{event_id}.yaml을 gitops patch(바꿀 필드만, 내용이 같으면 커밋 안 함). 차트가 설정 → Redis → 재고 Job → API·Ingress 순서로 앞 단계 Healthy 후 진행하므로 scaledUp과 stockLoad를 한 커밋에 쓴다. 파일이 없으면 EventFileNotFound",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "patch",
+          "filePath": "{% $opsValuesFilePath %}",
+          "set": "{% $scaleUpSet %}",
+          "commitMessage": "{% 'wf2-2: open event ' & $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "ScaleUpEvent"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "commitSha": "{% $states.result.Payload.commitSha %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "RefreshEventsAppSet"
+    },
+    "RefreshEventsAppSet": {
+      "Type": "Task",
+      "Comment": "frozen은 ApplicationSet이 읽는 값이라 patch 뒤 ApplicationSet argocd/events를 refresh해 바로 반영되게 한다(바뀐 것이 없어도 부르는 비용은 작다)",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "refreshAppSet",
+          "appSetName": "{% $argoAppSetName %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "RefreshEventsAppSet"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "appCheckCount": 0
+      },
+      "Output": {},
+      "Next": "WaitEventReady"
+    },
+    "WaitEventReady": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "CheckEventApp"
+    },
+    "CheckEventApp": {
+      "Type": "Task",
+      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = Synced + Healthy(재고 Job 완료 포함) + 반영 커밋이 commitSha 포함, DEGRADED = Job 실패 등. 그 밖은 WAITING(Lambda가 앱에 refresh도 건다). TODO(미정): 앱 이름(가정 event-{event_id})",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "appStatus",
+          "appName": "{% $argoAppName %}",
+          "commitSha": "{% $commitSha %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CheckEventApp"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "appCheckCount": "{% $appCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "IsEventAppReady"
+    },
+    "IsEventAppReady": {
+      "Type": "Choice",
+      "Comment": "30초 x 40회 = 최대 20분 대기(Karpenter 노드 생성 + Redis + 재고 Job). TODO(미정): 실제 소요 시간 확인 후 조정. DEGRADED는 기다려도 바뀌지 않으므로 바로 실패",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.state = 'READY' %}",
+          "Next": "OpenEntry"
+        },
+        {
+          "Condition": "{% $states.input.state = 'DEGRADED' %}",
+          "Next": "EventAppDegraded"
+        },
+        {
+          "Condition": "{% $states.input.state = 'WAITING' and $appCheckCount < 40 %}",
+          "Next": "WaitEventReady"
+        }
+      ],
+      "Default": "EventAppTimedOut"
+    },
+    "GitOpsFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "EventAppDegraded": {
+      "Type": "Fail",
+      "Error": "EventAppDegraded",
+      "Cause": "{% 'IsEventAppReady: 앱 ' & $argoAppName & ' Degraded, ' & $states.input.detail & ', 확인 ' & $appCheckCount & '회' %}"
+    },
+    "EventAppTimedOut": {
+      "Type": "Fail",
+      "Error": "EventAppTimedOut",
+      "Cause": "{% 'IsEventAppReady: 앱 ' & $argoAppName & ' 상태 ' & $states.input.state & ' (' & $states.input.detail & '), 확인 ' & $appCheckCount & '회 (20분 초과)' %}"
+    },
+    "OpenEntry": {
+      "Type": "Task",
+      "Comment": "KVS patch entryOpen: true. api-gate가 /api/*를 통과시키기 시작한다(active는 그대로). health 확인은 반드시 이 뒤에 한다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $kvsLambdaArn %}",
+        "Payload": {
+          "action": "patch",
+          "key": "{% $kvsKey %}",
+          "eventId": "{% $eventId %}",
+          "entryOpen": true
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "OpenEntry"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "KvsFailed"
+        }
+      ],
+      "Assign": {
+        "healthCheckCount": 0
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "WaitHealth"
+    },
+    "KvsFailed": {
+      "Type": "Fail",
+      "Error": "{% $states.input.Error %}",
+      "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
+    },
+    "WaitHealth": {
+      "Type": "Wait",
+      "Comment": "KVS 변경은 엣지에 수 초 뒤 반영된다",
+      "Seconds": 10,
+      "Next": "CheckHealth"
+    },
+    "CheckHealth": {
+      "Type": "Task",
+      "Comment": "GET {이벤트 주소}/api/issuance/health(Lambda tetra-dev-wf-event-check, mode health). CloudFront 주소로 해야 api-gate가 x-tetra-event-id를 붙인다. 이 Lambda가 예외로 실패해도 입장은 이미 열렸으므로 CloseEntry로 되돌린다(원래 Error·Cause는 Catch의 Assign으로 담는다)",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $eventCheckLambdaArn %}",
+        "Payload": {
+          "action": "check",
+          "mode": "health",
+          "url": "{% $healthUrl %}",
+          "eventId": "{% $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "openFailError": "{% $states.errorOutput.Error %}",
+            "openFailCause": "{% 'CheckHealth: ' & $states.errorOutput.Cause %}"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "CloseEntry"
+        }
+      ],
+      "Assign": {
+        "healthCheckCount": "{% $healthCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "IsHealthy"
+    },
+    "IsHealthy": {
+      "Type": "Choice",
+      "Comment": "10초 x 18회 = 최대 3분 대기. READY = 200 + data.eventId 같음. FAILED(eventId 다름, 404 closed 등)와 횟수 초과는 원래 Error·Cause를 이 규칙의 Assign으로 담고 CloseEntry로 entryOpen을 되돌린다. 마지막 규칙은 횟수 초과(그리고 예상 밖 state)",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.state = 'READY' %}",
+          "Next": "FreezeEvent"
+        },
+        {
+          "Condition": "{% $states.input.state = 'FAILED' %}",
+          "Assign": {
+            "openFailError": "EndpointCheckFailed",
+            "openFailCause": "{% 'IsHealthy: ' & $healthUrl & ' 응답 ' & $string($states.input.status) & ', ' & $states.input.detail & ', 확인 ' & $healthCheckCount & '회' %}"
+          },
+          "Next": "CloseEntry"
+        },
+        {
+          "Condition": "{% $states.input.state = 'WAITING' and $healthCheckCount < 18 %}",
+          "Next": "WaitHealth"
+        },
+        {
+          "Condition": "{% true %}",
+          "Assign": {
+            "openFailError": "HealthCheckTimedOut",
+            "openFailCause": "{% 'IsHealthy: ' & $healthUrl & ' 마지막 ' & $string($states.input.status) & ', ' & $states.input.detail & ', 확인 ' & $healthCheckCount & '회 (3분 초과)' %}"
+          },
+          "Next": "CloseEntry"
+        }
+      ]
+    },
+    "CloseEntry": {
+      "Type": "Task",
+      "Comment": "health를 확인하지 못했으므로 KVS patch entryOpen: false로 되돌려 준비 안 된 API에 사용자가 들어오지 않게 한다. 이것까지 실패해도 원래 실패(openFailError)로 끝내고 Cause에 되돌림 실패를 덧붙인다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $kvsLambdaArn %}",
+        "Payload": {
+          "action": "patch",
+          "key": "{% $kvsKey %}",
+          "eventId": "{% $eventId %}",
+          "entryOpen": false
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "openFailCause": "{% $openFailCause & ' / CloseEntry: entryOpen을 되돌리지 못함 ' & $states.errorOutput.Error & ': ' & $states.errorOutput.Cause %}"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "HealthCheckFailed"
+        }
+      ],
+      "Output": "{% $states.result.Payload %}",
+      "Next": "HealthCheckFailed"
+    },
+    "HealthCheckFailed": {
+      "Type": "Fail",
+      "Comment": "원래 실패: EndpointCheckFailed(health FAILED), HealthCheckTimedOut(3분 초과), 또는 CheckHealth Lambda의 원래 에러",
+      "Error": "{% $openFailError %}",
+      "Cause": "{% $openFailCause %}"
+    },
+    "FreezeEvent": {
+      "Type": "Task",
+      "Comment": "gitops patch frozen: true(그 이벤트 앱의 자동 배포만 끔). 반영을 기다리지 않는다: 동결되면 앱 revision이 이 커밋에 도달하지 않을 수 있다. TODO(미정): frozen 적용 방식 인프라 확인. 실패하면 이벤트는 이미 열려 있으나 Fail(OPEN_FAILED)로 두고 KVS는 되돌리지 않는다(운영자 판단)",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "patch",
+          "filePath": "{% $opsValuesFilePath %}",
+          "set": {
+            "frozen": true
+          },
+          "commitMessage": "{% 'wf2-2: freeze event ' & $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "FreezeEvent"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Output": "{% $states.result.Payload %}",
+      "Next": "EventOpened"
+    },
+    "EventOpened": {
+      "Type": "Succeed"
+    }
+  }
+}
