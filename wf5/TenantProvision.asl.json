@@ -679,7 +679,7 @@
               "ResourceRecordSet": {
                 "Name": "{% $certDomainName %}",
                 "Type": "CNAME",
-                "TTL": 300,
+                "Ttl": 300,
                 "ResourceRecords": [
                   {
                     "Value": "{% $connectionGroupEndpoint %}"
