@@ -25,7 +25,7 @@
         "endpointUrl": "{% '' & $states.input.endpoint_url %}",
         "layoutConfig": "{% $exists($states.input.layout_config) ? $states.input.layout_config : null %}",
         "storageBucketName": "{% 'tetra-storage-${env}-' & $states.input.tenant_id %}",
-        "templateBucketName": "tetra-templates-${env}",
+        "templateBucketName": "${template_bucket}",
         "liveFolder": "{% 'events/live/' & $states.input.event_id & '/' %}",
         "kvsKey": "{% $states.input.slug & '.' & $states.input.tenant_id %}",
         "opsValuesFilePath": "{% 'events/${env}/' & $states.input.event_id & '.yaml' %}",

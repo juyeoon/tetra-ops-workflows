@@ -70,14 +70,14 @@ locals {
       GITLAB_URL              = local.gitlab_url
       GITLAB_PROJECT          = var.gitlab_project
       GITLAB_BRANCH           = var.gitlab_branch
-      GITLAB_TOKEN_SECRET_ARN = aws_secretsmanager_secret.gitlab_bot_token.arn
+      GITLAB_TOKEN_SECRET_ARN = data.aws_secretsmanager_secret.gitlab_bot_token.arn
       EKS_CLUSTER_NAME        = local.eks_cluster_name
       # 둘 다 주면 Lambda가 eks:DescribeCluster를 부르지 않는다(역할에도 그 권한을 주지 않음)
       EKS_ENDPOINT = local.eks_cluster_endpoint
       EKS_CA_DATA  = data.aws_eks_cluster.this.certificate_authority[0].data
     }
     kvs = {
-      KVS_ARN = var.kvs_arn
+      KVS_ARN = local.kvs_arn
     }
   }
 }
@@ -174,13 +174,27 @@ resource "aws_iam_role_policy" "certificate" {
   policy = data.aws_iam_policy_document.certificate.json
 }
 
-# gitops: GitLab 토큰 비밀 읽기만. EKS 엔드포인트·CA를 환경 변수로 주므로 eks:DescribeCluster는 주지 않는다.
-# EKS 접근은 eks_access.tf(access entry, 그룹 tetra-workflow), STS 권한은 필요 없다(토큰은 서명만)
+# gitops: GitLab 토큰 비밀 읽기만(금고가 고객 관리 KMS 키를 쓰면 그 키의 Decrypt도, secrets.tf). EKS 엔드포인트·CA를 환경 변수로 주므로
+# eks:DescribeCluster는 주지 않는다. EKS 접근은 eks_access.tf(access entry, 그룹 tetra-workflow), STS 권한은 필요 없다(토큰은 서명만)
 data "aws_iam_policy_document" "gitops" {
   statement {
     sid       = "GitLabToken"
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret.gitlab_bot_token.arn]
+    resources = [data.aws_secretsmanager_secret.gitlab_bot_token.arn]
+  }
+
+  dynamic "statement" {
+    for_each = data.aws_kms_key.gitlab_bot_token
+    content {
+      sid       = "GitLabTokenKms"
+      actions   = ["kms:Decrypt"]
+      resources = [statement.value.arn]
+      condition {
+        test     = "StringEquals"
+        variable = "kms:ViaService"
+        values   = ["secretsmanager.${var.region}.amazonaws.com"]
+      }
+    }
   }
 }
 
@@ -190,7 +204,7 @@ resource "aws_iam_role_policy" "gitops" {
   policy = data.aws_iam_policy_document.gitops.json
 }
 
-# copy-template: 템플릿 버킷 apps/* 읽기(같은 계정이라 버킷 정책 없이 IAM만으로 읽힘, 10-19), live 폴더 쓰기 (../dev-docs/wf1-2/IAM_권한_목록.md)
+# copy-template: 템플릿 버킷 apps/* 읽기(40-edge 버킷 정책에도 이 역할의 apps/* 읽기가 있지만 같은 계정이라 역할 정책도 필요, 10-20), live 폴더 쓰기 (../dev-docs/wf1-2/IAM_권한_목록.md)
 data "aws_iam_policy_document" "copy_template" {
   statement {
     sid       = "ListTemplateApps"
@@ -235,10 +249,8 @@ resource "aws_iam_role_policy" "event_json" {
   policy = data.aws_iam_policy_document.event_json.json
 }
 
-# kvs: KVS 하나의 Describe·Get·Put. kvs_arn을 받기 전("TODO")에는 정책을 만들지 않는다(잘못된 ARN으로 apply가 실패하지 않게)
+# kvs: 공유 KVS(40-edge) 하나의 Describe·Get·Put
 data "aws_iam_policy_document" "kvs" {
-  count = var.kvs_arn == "TODO" ? 0 : 1
-
   statement {
     sid = "EventKeys"
     actions = [
@@ -246,16 +258,14 @@ data "aws_iam_policy_document" "kvs" {
       "cloudfront-keyvaluestore:GetKey",
       "cloudfront-keyvaluestore:PutKey",
     ]
-    resources = [var.kvs_arn]
+    resources = [local.kvs_arn]
   }
 }
 
 resource "aws_iam_role_policy" "kvs" {
-  count = var.kvs_arn == "TODO" ? 0 : 1
-
   name   = "kvs"
   role   = aws_iam_role.lambda["kvs"].id
-  policy = data.aws_iam_policy_document.kvs[0].json
+  policy = data.aws_iam_policy_document.kvs.json
 }
 
 # endpoint-check, event-check: AWS 권한 없음(기본 로그 권한만)

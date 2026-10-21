@@ -69,18 +69,11 @@ output "gitops_lambda_security_group_id" {
 }
 
 output "gitlab_token_secret_arn" {
-  description = "GitLab 봇 토큰 비밀(값은 사람이 넣는다, README)"
-  value       = aws_secretsmanager_secret.gitlab_bot_token.arn
+  description = "GitLab 봇 토큰 금고 tetra/{env}/gitlab/ops-bot(인프라가 만들고 값을 넣음, 이 구성은 읽기만)"
+  value       = data.aws_secretsmanager_secret.gitlab_bot_token.arn
 }
 
 output "console_task_role_arn" {
   description = "참고: Console 태스크 역할(35-web). 우리 상태 머신 StartExecution·결과 큐 수신 권한이 있는지 확인용"
   value       = local.console_task_role_arn
-}
-
-# ---------- 아직 받지 못한 값 ----------
-
-output "pending_values" {
-  description = "terraform.tfvars에서 아직 \"TODO\"인 변수(40-edge). 비어 있어야 WF5·WF1-2~WF4가 실제로 동작한다"
-  value       = local.pending_values
 }

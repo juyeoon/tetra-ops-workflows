@@ -21,7 +21,7 @@
         "distributionId": "${distribution_id}",
         "distributionArn": "${distribution_arn}",
         "connectionGroupId": "${connection_group_id}",
-        "connectionGroupEndpoint": "${connection_group_endpoint}",
+        "connectionGroupRoutingEndpoint": "${connection_group_routing_endpoint}",
         "hostedZoneId": "${hosted_zone_id}",
         "certificateLambdaArn": "${certificate_lambda_arn}",
         "gitopsLambdaArn": "${gitops_lambda_arn}",
@@ -514,7 +514,7 @@
     },
     "CreateDistributionTenant": {
       "Type": "Task",
-      "Comment": "공유 multi-tenant distribution 아래 테넌트별 distribution tenant. 도메인·인증서는 테넌트 것, 오리진은 파라미터 contentBucket으로 테넌트 콘텐츠 버킷 지정. 이미 있으면(재실행) GetExistingDistributionTenant로 이어서 쓴다",
+      "Comment": "공유 multi-tenant distribution 아래 테넌트별 distribution tenant. 도메인·인증서는 테넌트 것, 오리진은 파라미터 bucketName(부모 distribution이 정한 이름, 인수인계 2차 4-3)으로 테넌트 콘텐츠 버킷 지정. 이미 있으면(재실행) GetExistingDistributionTenant로 이어서 쓴다",
       "Resource": "arn:aws:states:::aws-sdk:cloudfront:createDistributionTenant",
       "Arguments": {
         "DistributionId": "{% $distributionId %}",
@@ -532,7 +532,7 @@
         },
         "Parameters": [
           {
-            "Name": "contentBucket",
+            "Name": "bucketName",
             "Value": "{% $storageBucketName %}"
           }
         ],
@@ -642,7 +642,7 @@
     },
     "PutContentBucketPolicy": {
       "Type": "Task",
-      "Comment": "OAC: CloudFront만 events/live/* 를 읽게 한다(assets/ 배너 원본은 CloudFront도 못 읽음). Policy는 문자열이어야 해서 $string()으로 만든다. 덮어쓰기라 재실행해도 같다. TODO(미정): AWS:SourceArn이 부모 distribution인지 distribution tenant인지 PoC 확인. 지금은 부모 ARN",
+      "Comment": "OAC: CloudFront만 events/live/* 를 읽게 한다(assets/ 배너 원본은 CloudFront도 못 읽음). Policy는 문자열이어야 해서 $string()으로 만든다. 덮어쓰기라 재실행해도 같다. AWS:SourceArn은 부모 distribution ARN 하나로 충분하다(tenant ARN 불필요, 인수인계 2차 4-1)",
       "Resource": "arn:aws:states:::aws-sdk:s3:putBucketPolicy",
       "Arguments": {
         "Bucket": "{% $storageBucketName %}",
@@ -667,7 +667,7 @@
     },
     "UpsertWildcardRecord": {
       "Type": "Task",
-      "Comment": "*.{tenant_id}.${platform_domain} → connection group 라우팅 엔드포인트. UPSERT라 재실행해도 같다",
+      "Comment": "*.{tenant_id}.${platform_domain} → connection group 라우팅 엔드포인트, TTL 60(인수인계 2차 4-4). UPSERT라 재실행해도 같다",
       "Resource": "arn:aws:states:::aws-sdk:route53:changeResourceRecordSets",
       "Arguments": {
         "HostedZoneId": "{% $hostedZoneId %}",
@@ -679,10 +679,10 @@
               "ResourceRecordSet": {
                 "Name": "{% $certDomainName %}",
                 "Type": "CNAME",
-                "Ttl": 300,
+                "Ttl": 60,
                 "ResourceRecords": [
                   {
-                    "Value": "{% $connectionGroupEndpoint %}"
+                    "Value": "{% $connectionGroupRoutingEndpoint %}"
                   }
                 ]
               }

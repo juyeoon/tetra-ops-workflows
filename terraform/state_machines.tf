@@ -223,6 +223,7 @@ resource "aws_sfn_state_machine" "event_register" {
   role_arn = aws_iam_role.state_machine["event-register"].arn
   definition = templatefile("${local.repo_root}/wf1-2/EventRegister.asl.json", {
     env                      = var.env
+    template_bucket          = local.template_bucket
     copy_template_lambda_arn = local.lambda_arn["copy-template"]
     event_json_lambda_arn    = local.lambda_arn["event-json"]
     kvs_lambda_arn           = local.lambda_arn["kvs"]
@@ -249,16 +250,16 @@ resource "aws_sfn_state_machine" "tenant_provision" {
   type     = "STANDARD"
   role_arn = aws_iam_role.state_machine["tenant-provision"].arn
   definition = templatefile("${local.repo_root}/wf5/TenantProvision.asl.json", {
-    env                       = var.env
-    platform_domain           = var.platform_domain
-    distribution_id           = var.distribution_id
-    distribution_arn          = local.distribution_arn
-    connection_group_id       = var.connection_group_id
-    connection_group_endpoint = var.connection_group_endpoint
-    hosted_zone_id            = data.aws_route53_zone.platform.zone_id
-    certificate_lambda_arn    = local.lambda_arn["certificate"]
-    gitops_lambda_arn         = local.lambda_arn["gitops"]
-    check_lambda_arn          = local.lambda_arn["endpoint-check"]
+    env                               = var.env
+    platform_domain                   = var.platform_domain
+    distribution_id                   = local.distribution_id
+    distribution_arn                  = local.distribution_arn
+    connection_group_id               = local.connection_group_id
+    connection_group_routing_endpoint = local.connection_group_routing_endpoint
+    hosted_zone_id                    = data.aws_route53_zone.platform.zone_id
+    certificate_lambda_arn            = local.lambda_arn["certificate"]
+    gitops_lambda_arn                 = local.lambda_arn["gitops"]
+    check_lambda_arn                  = local.lambda_arn["endpoint-check"]
   })
 
   logging_configuration {

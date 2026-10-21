@@ -25,7 +25,7 @@ function minus90(s) {
   expect('event-open = start_at − 90분', vars.eventOpenScheduleAt === minus90(baseInput.start_at), vars.eventOpenScheduleAt);
 
   const copy = await ev(br(0).CopyEventTemplate.Arguments, vars, {});
-  expect('CopyEventTemplate', copy.Payload.sourceBucket === `tetra-templates-${values.env}` && copy.Payload.destPrefix === 'events/live/1043/', J(copy.Payload));
+  expect('CopyEventTemplate', copy.Payload.sourceBucket === values.template_bucket && copy.Payload.destPrefix === 'events/live/1043/', J(copy.Payload));
   const banner = await ev(br(1).CopyEventBanner.Arguments, vars, {});
   expect('CopyEventBanner', banner.Key === 'events/live/1043/banner.png', J(banner));
   const commit = await ev(br(2).CommitEventValues.Arguments, vars, {});
