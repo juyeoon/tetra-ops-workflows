@@ -45,9 +45,14 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
   console.log('     OpenEntry args     ', J(r.calls.args.OpenEntry[0].Payload));
   console.log('     CheckHealth args   ', J(r.calls.args.CheckHealth[0].Payload));
   console.log('     FreezeEvent args   ', J(r.calls.args.FreezeEvent[0].Payload));
+  expect('CheckEventApp expectValues = set − frozen, acceptHealth 기본(없음), commitSha 없음',
+    J(r.calls.args.CheckEventApp[0].Payload) === J({ action: 'appStatus', appName: 'event-1043', expectValues: { scaledUp: true, stockLoad: true } }),
+    J(r.calls.args.CheckEventApp[0].Payload));
   r = await run(EO, loadJson('wf2-2/EventOpen.rerun.input.json'), happy);
   expect('재실행 stock_load_run: 2 → set에 stockLoadRun', J(r.calls.args.ScaleUpEvent[0].Payload.set) === J({ scaledUp: true, stockLoad: true, frozen: false, stockLoadRun: 2 }),
     J(r.calls.args.ScaleUpEvent[0].Payload.set));
+  expect('재실행 stock_load_run: 2 → expectValues에도 stockLoadRun', J(r.calls.args.CheckEventApp[0].Payload.expectValues) === J({ scaledUp: true, stockLoad: true, stockLoadRun: 2 }),
+    J(r.calls.args.CheckEventApp[0].Payload.expectValues));
 
   const toHealth = { ...happy, CheckHealth: null };
   const healthCases = [
@@ -90,9 +95,14 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
   for (const st of ['CloseEvent', 'CheckClosed', 'ReadEventFile', 'StartAggregate', 'RefreshForAggregate', 'CheckAggregate', 'DeleteEventFile', 'RefreshEventsAppSet', 'CheckAppRemoved']) {
     console.log(`     ${st.padEnd(20)}`, J(r.calls.args[st][0].Payload));
   }
+  expect('CheckAggregate expectValues = set − frozen, commitSha 없음',
+    J(r.calls.args.CheckAggregate[0].Payload) === J({ action: 'appStatus', appName: 'event-1043', expectValues: { aggregate: true } }),
+    J(r.calls.args.CheckAggregate[0].Payload));
   r = await run(EE, loadJson('wf4/EventEnd.rerun.input.json'), { ...endBase, ReadEventFile: [fileWith({ eventId: 1043, scaledUp: true })] });
   expect('재실행 aggregate_run: 2 → set에 aggregateRun', J(r.calls.args.StartAggregate[0].Payload.set) === J({ frozen: false, aggregate: true, aggregateRun: 2 }),
     J(r.calls.args.StartAggregate[0].Payload.set));
+  expect('재실행 aggregate_run: 2 → expectValues에도 aggregateRun', J(r.calls.args.CheckAggregate[0].Payload.expectValues) === J({ aggregate: true, aggregateRun: 2 }),
+    J(r.calls.args.CheckAggregate[0].Payload.expectValues));
 
   r = await run(EE, loadJson('wf4/EventEnd.input.json'), { ...endBase, ReadEventFile: [{ exists: false, fields: null }] });
   expect('파일 없음 → RefreshEventsAppSet → 앱 삭제 확인 → EventEnded(집계·삭제 안 함)',

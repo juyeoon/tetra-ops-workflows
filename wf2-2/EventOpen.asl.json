@@ -6,7 +6,7 @@
   "States": {
     "Init": {
       "Type": "Pass",
-      "Comment": "입력({tenant_id, event_id, slug}, 재실행 때만 stock_load_run 2 이상)은 여기서만 읽는다. scaleUpSet은 이벤트 파일에서 바꿀 필드만 담는다. frozen: false는 동결 뒤 재실행이면 ArgoCD가 새 커밋을 반영하도록 넣는다(첫 실행에서는 이미 false라 바뀌지 않음). stockLoadRun은 입력에 있을 때만(없으면 차트 기본 1)",
+      "Comment": "입력({tenant_id, event_id, slug}, 재실행 때만 stock_load_run 2 이상)은 여기서만 읽는다. scaleUpSet은 이벤트 파일에서 바꿀 필드만 담는다. scaleUpExpect는 반영 확인(CheckEventApp)에서 앱 valuesObject와 비교할 값으로 scaleUpSet에서 frozen만 뺀 것이다(frozen은 ApplicationSet이 syncPolicy로 쓰는 값). frozen: false는 동결 뒤 재실행이면 ArgoCD가 새 커밋을 반영하도록 넣는다(첫 실행에서는 이미 false라 바뀌지 않음). stockLoadRun은 입력에 있을 때만(없으면 차트 기본 1)",
       "Assign": {
         "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $id := $in.event_id; $run := $in.stock_load_run; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', ($exists($run) ? ($type($run) = 'number' ? ($run >= 2 and $run = $floor($run)) : false) : true) ? '' : 'stock_load_run' ]; '' & $join($bad[$ != ''], ', ') ) %}",
         "eventId": "{% $type($states.input.event_id) = 'number' ? $states.input.event_id : null %}",
@@ -16,6 +16,7 @@
         "argoAppSetName": "events",
         "argoAppName": "{% 'event-' & $states.input.event_id %}",
         "scaleUpSet": "{% ( $r := $states.input.stock_load_run; $merge([{ 'scaledUp': true, 'stockLoad': true, 'frozen': false }, $type($r) = 'number' ? { 'stockLoadRun': $r } : {}]) ) %}",
+        "scaleUpExpect": "{% ( $r := $states.input.stock_load_run; $merge([{ 'scaledUp': true, 'stockLoad': true }, $type($r) = 'number' ? { 'stockLoadRun': $r } : {}]) ) %}",
         "kvsLambdaArn": "${kvs_lambda_arn}",
         "gitopsLambdaArn": "${gitops_lambda_arn}",
         "eventCheckLambdaArn": "${event_check_lambda_arn}"
@@ -73,9 +74,6 @@
           "Next": "GitOpsFailed"
         }
       ],
-      "Assign": {
-        "commitSha": "{% $states.result.Payload.commitSha %}"
-      },
       "Output": "{% $states.result.Payload %}",
       "Next": "RefreshEventsAppSet"
     },
@@ -125,14 +123,14 @@
     },
     "CheckEventApp": {
       "Type": "Task",
-      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = Synced + Healthy(재고 Job 완료 포함) + 반영 커밋이 commitSha 포함, DEGRADED = Job 실패 등. 그 밖은 WAITING(Lambda가 앱에 refresh도 건다). TODO(미정): 앱 이름(가정 event-{event_id})",
+      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = Synced + Healthy(재고 Job 완료 포함) + 앱 comparedTo valuesObject가 scaleUpExpect를 포함, DEGRADED = Job 실패 등. TODO(첫 실행 확인): event 앱 valuesObject에 scaledUp·stockLoad(·stockLoadRun)가 그대로 들어가는지. 그 밖은 WAITING(Lambda가 앱에 refresh도 건다). TODO(미정): 앱 이름(가정 event-{event_id})",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Arguments": {
         "FunctionName": "{% $gitopsLambdaArn %}",
         "Payload": {
           "action": "appStatus",
           "appName": "{% $argoAppName %}",
-          "commitSha": "{% $commitSha %}"
+          "expectValues": "{% $scaleUpExpect %}"
         }
       },
       "Retry": [
@@ -367,7 +365,7 @@
     },
     "FreezeEvent": {
       "Type": "Task",
-      "Comment": "gitops patch frozen: true(그 이벤트 앱의 자동 배포만 끔). 반영을 기다리지 않는다: 동결되면 앱 revision이 이 커밋에 도달하지 않을 수 있다. TODO(미정): frozen 적용 방식 인프라 확인. 실패하면 이벤트는 이미 열려 있으나 Fail(OPEN_FAILED)로 두고 KVS는 되돌리지 않는다(운영자 판단)",
+      "Comment": "gitops patch frozen: true(그 이벤트 앱의 자동 배포만 끔). 반영을 기다리지 않는다: 동결은 ApplicationSet이 앱의 자동 Sync를 끄는 것이라 확인할 값 변화가 없다. TODO(미정): frozen 적용 방식 인프라 확인. 실패하면 이벤트는 이미 열려 있으나 Fail(OPEN_FAILED)로 두고 KVS는 되돌리지 않는다(운영자 판단)",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Arguments": {
         "FunctionName": "{% $gitopsLambdaArn %}",

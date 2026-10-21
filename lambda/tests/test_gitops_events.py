@@ -200,15 +200,20 @@ class AppAbsenceTest(unittest.TestCase):
         with self.assertRaises(g.ApiException):
             self.call()
 
-    def test_default_and_present_keep_existing_behavior(self):
+    def test_default_and_present_use_values(self):
+        values = {"scaledUp": True}
+        with mock.patch.object(g, "app_status", return_value={"state": "READY"}) as st:
+            g.handler({"action": "appStatus", "appName": "event-1043", "expectValues": values}, None)
+            g.handler({"action": "appStatus", "appName": "event-1043", "expectValues": values, "expect": "present",
+                       "acceptHealth": ["Suspended"]}, None)
+        self.assertEqual(st.call_args_list, [mock.call("event-1043", values, ["Healthy"]),
+                                             mock.call("event-1043", values, ["Suspended"])])
+
+    def test_present_ignores_old_commit_sha(self):
+        # 예전 입력(commitSha)이 와도 쓰지 않는다. expectValues가 없으면 sync·health만 본다
         with mock.patch.object(g, "app_status", return_value={"state": "READY"}) as st:
             g.handler({"action": "appStatus", "appName": "event-1043", "commitSha": SHA}, None)
-            g.handler({"action": "appStatus", "appName": "event-1043", "commitSha": SHA, "expect": "present"}, None)
-        self.assertEqual(st.call_args_list, [mock.call("event-1043", SHA), mock.call("event-1043", SHA)])
-
-    def test_present_still_requires_commit_sha(self):
-        with self.assertRaises(KeyError):
-            g.handler({"action": "appStatus", "appName": "event-1043"}, None)
+        st.assert_called_once_with("event-1043", {}, ["Healthy"])
 
     def test_unknown_expect(self):
         with self.assertRaises(ValueError):

@@ -150,7 +150,7 @@
           "States": {
             "CommitEventValues": {
               "Type": "Task",
-              "Comment": "ops-values에 events/{env}/{event_id}.yaml 커밋(Lambda tetra-dev-wf-gitops, VPC 안). fields는 Lambda가 키 순서대로 YAML로 만든다. scaledUp: false라 API·Redis는 0개로 만들어진다. stockLoadRun·aggregateRun은 넣지 않는다(재실행 때 WF2-2·WF4가 넣음). 내용이 같으면 커밋하지 않고 그 파일의 마지막 커밋 SHA를 돌려준다",
+              "Comment": "ops-values에 events/{env}/{event_id}.yaml 커밋(Lambda tetra-dev-wf-gitops, VPC 안). fields는 Lambda가 키 순서대로 YAML로 만든다. scaledUp: false라 API·Redis는 0개로 만들어진다. stockLoadRun·aggregateRun은 넣지 않는다(재실행 때 WF2-2·WF4가 넣음). 내용이 같으면 커밋하지 않는다. 결과의 커밋 SHA는 쓰지 않는다(반영 확인은 앱 값으로, CheckEventAppStatus)",
               "Resource": "arn:aws:states:::lambda:invoke",
               "Arguments": {
                 "FunctionName": "{% $gitopsLambdaArn %}",
@@ -192,9 +192,6 @@
                   "Next": "GitOpsFailed"
                 }
               ],
-              "Assign": {
-                "commitSha": "{% $states.result.Payload.commitSha %}"
-              },
               "Next": "RefreshEventsAppSet"
             },
             "RefreshEventsAppSet": {
@@ -242,14 +239,23 @@
             },
             "CheckEventAppStatus": {
               "Type": "Task",
-              "Comment": "Application argocd/{argoAppName} 조회. READY = Synced + Healthy + 반영 커밋이 commitSha 포함, DEGRADED = Health Degraded, 그 밖은 WAITING(앱이 있으면 Lambda가 refresh도 건다). TODO(미정): 앱 이름(인프라 확인, 가정 event-{event_id})과 이벤트 리소스가 들어갈 Namespace",
+              "Comment": "Application argocd/{argoAppName} 조회. READY = Synced + health Suspended 또는 Healthy(scaledUp: false라 KEDA ScaledObject가 일시정지되어 앱 전체가 Suspended, 인수인계 JYP 3-3. Healthy도 받는다: 차트가 바뀌어 scaledUp: false 앱이 Healthy가 돼도 끝까지 기다리지 않게) + 앱 comparedTo valuesObject가 CommitEventValues에 쓴 값을 포함. DEGRADED = Health Degraded, 그 밖은 WAITING(앱이 있으면 Lambda가 refresh도 건다). frozen은 ApplicationSet이 syncPolicy로 쓰는 값이라 비교하지 않는다. TODO(첫 실행 확인): event 앱도 tenant 앱처럼 파일 값이 valuesObject에 그대로 들어가는지(키 이름·trafficPlan 변환 여부). 없는 키가 있으면 expectValues에서 뺀다. 앱 이름(가정 event-{event_id})",
               "Resource": "arn:aws:states:::lambda:invoke",
               "Arguments": {
                 "FunctionName": "{% $gitopsLambdaArn %}",
                 "Payload": {
                   "action": "appStatus",
                   "appName": "{% $argoAppName %}",
-                  "commitSha": "{% $commitSha %}"
+                  "expectValues": {
+                    "eventId": "{% $eventId %}",
+                    "tenantId": "{% $tenantId %}",
+                    "slug": "{% $slug %}",
+                    "trafficPlan": "{% $trafficPlan %}",
+                    "scaledUp": false,
+                    "stockLoad": false,
+                    "aggregate": false
+                  },
+                  "acceptHealth": ["Suspended", "Healthy"]
                 }
               },
               "Retry": [
@@ -282,7 +288,7 @@
             },
             "IsEventAppReady": {
               "Type": "Choice",
-              "Comment": "30초 x 20회 = 최대 10분 대기. 앱이 scaledUp: false로 만들어지므로 Synced + Healthy를 기대한다. DEGRADED는 기다려도 바뀌지 않으므로 바로 실패",
+              "Comment": "30초 x 20회 = 최대 10분 대기. 앱이 scaledUp: false로 만들어지므로 Synced + Suspended(또는 Healthy) + 값 일치를 기대한다(Lambda가 판정). DEGRADED는 기다려도 바뀌지 않으므로 바로 실패",
               "Choices": [
                 {
                   "Condition": "{% $states.input.state = 'READY' %}",

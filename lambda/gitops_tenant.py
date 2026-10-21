@@ -10,6 +10,7 @@ TODO(미정): 패키징 방식(zip에 의존성 포함 / Lambda Layer / 컨테�
 import base64
 import json
 import os
+import re
 import tempfile
 import time
 from urllib.parse import quote
@@ -38,6 +39,9 @@ GITLAB_TIMEOUT = 10
 # 일시 오류(5xx·409·429, 연결 오류·타임아웃)만 함수 안에서 짧게 다시 시도한다. 긴 대기는 상태 머신 루프로
 GITLAB_RETRIES = 2
 GITLAB_RETRY_SECONDS = 1
+# appStatus present에서 완료로 보는 health. WF1-2(scaledUp: false)는 ["Suspended"]를 넘긴다
+DEFAULT_ACCEPT_HEALTH = ["Healthy"]
+NUMBER_PATTERN = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?")
 
 secretsmanager = boto3.client("secretsmanager")
 eks = boto3.client("eks")
@@ -59,7 +63,9 @@ def handler(event, context):
     if action == "appStatus":
         expect = event.get("expect", "present")
         if expect == "present":
-            return app_status(event["appName"], event["commitSha"])
+            return app_status(
+                event["appName"], event.get("expectValues", {}), event.get("acceptHealth", DEFAULT_ACCEPT_HEALTH)
+            )
         if expect == "absent":
             return app_absence(event["appName"])
         raise ValueError(f"unknown expect: {expect}")
@@ -241,24 +247,6 @@ def post_commit(session, message, file_action):
     return resp.json()["id"]
 
 
-def is_ancestor(session, commit_sha, revision):
-    """commit_sha가 revision의 조상(또는 같은 커밋)이면 True. revision을 GitLab이 모르면 False."""
-    return with_gitlab_retry(lambda: is_ancestor_once(session, commit_sha, revision))
-
-
-def is_ancestor_once(session, commit_sha, revision):
-    resp = session.get(
-        project_url("/repository/merge_base"),
-        params=[("refs[]", commit_sha), ("refs[]", revision)],
-        timeout=GITLAB_TIMEOUT,
-    )
-    if resp.status_code in (400, 404):
-        return False
-    raise_if_transient(resp)
-    resp.raise_for_status()
-    return resp.json()["id"] == commit_sha
-
-
 # ---------- EKS / ArgoCD ----------
 
 def custom_objects_api():
@@ -324,7 +312,11 @@ def refresh_app_set(app_set_name):
     return {}
 
 
-def app_status(app_name, commit_sha):
+def app_status(app_name, expect_values, accept_health):
+    if not isinstance(expect_values, dict):
+        raise ValueError("expectValues must be an object")
+    if not isinstance(accept_health, list) or not accept_health or not all(isinstance(h, str) for h in accept_health):
+        raise ValueError("acceptHealth must be a non-empty list of strings")
     api = custom_objects_api()
     try:
         app = api.get_namespaced_custom_object(ARGO_GROUP, ARGO_VERSION, ARGOCD_NAMESPACE, "applications", app_name)
@@ -333,7 +325,7 @@ def app_status(app_name, commit_sha):
             return {"state": "WAITING", "detail": "app not found"}
         raise
 
-    state, detail = judge_app(app, commit_sha, lambda revision: is_ancestor(gitlab_session(), commit_sha, revision))
+    state, detail = judge_app(app, expect_values, accept_health)
     if state == "WAITING":
         patch_annotation(api, "applications", app_name, "argocd.argoproj.io/refresh", "normal")
     return {"state": state, "detail": detail}
@@ -355,29 +347,75 @@ def app_absence(app_name):
     return {"state": "WAITING", "detail": "app deleting" if deleting else "app still exists"}
 
 
-def judge_app(app, commit_sha, ancestor_check):
+def judge_app(app, expect_values, accept_health):
     """Application 상태로 READY / WAITING / DEGRADED를 정한다.
 
-    READY = Synced + Healthy + 반영 커밋이 commit_sha를 포함(같거나, commit_sha가 그 조상).
-    다른 테넌트·이벤트 커밋이 뒤따르면 revision이 앞서 나가므로 조상까지 본다.
-    TODO(미정): 인프라 합의 문구는 "revision = 커밋 SHA". 조상 판정으로 넓히는 것 인프라 확인 필요
+    READY = sync Synced + health가 accept_health 중 하나 + status.sync.comparedTo.source.helm.valuesObject가
+    expect_values의 키·값을 모두 포함(normalize로 "1"과 1, "true"와 true를 같게 본다).
+    ApplicationSet이 ops-values 파일을 읽어 앱의 valuesObject로 넣고 차트는 ECR에서 받으므로(10-21 확인),
+    sync.revision은 차트 버전("0.1.0")이라 ops-values 커밋 SHA로는 판정할 수 없다. comparedTo는 ArgoCD가
+    마지막으로 비교한 원하는 상태이고, Synced는 실제 리소스가 그것과 같다는 뜻이다.
+    TODO(미정): 다중 소스(comparedTo.sources)는 보지 않는다(지금 앱은 모두 단일 소스). 있으면 valuesObject 없음으로 WAITING
     """
     status = app.get("status", {})
     sync = status.get("sync", {})
     sync_status = sync.get("status", "Unknown")
     health = status.get("health", {}).get("status", "Unknown")
-    # 단일 소스는 revision, 다중 소스는 revisions. 다중 소스는 하나라도 commit_sha를 포함하면 READY.
-    # ops-values가 아닌 소스의 SHA는 GitLab이 몰라 ancestor_check가 False를 돌려 건너뛴다
-    # TODO(미정): ApplicationSet tenants가 어느 쪽인지 첫 실행 때 확인
-    revisions = [sync["revision"]] if sync.get("revision") else list(sync.get("revisions") or [])
-    detail = f"sync={sync_status}, health={health}, revision={','.join(revisions) or '-'}"
+    values = compared_values(sync)
+    detail = f"sync={sync_status}, health={health}, values={describe_values(values, expect_values)}"
 
+    # Degraded는 기다려도 바뀌지 않으므로 다른 조건보다 먼저 본다
     if health == "Degraded":
         return "DEGRADED", detail
-    if sync_status != "Synced" or health != "Healthy" or not revisions:
+    if sync_status != "Synced" or health not in accept_health:
         return "WAITING", detail
-    if commit_sha in revisions:
-        return "READY", detail
-    if any(ancestor_check(r) for r in revisions):
-        return "READY", detail + " (commitSha is ancestor)"
-    return "WAITING", detail
+    if expect_values and values is None:
+        return "WAITING", detail
+    mismatched = [k for k in expect_values if k not in values or normalize(values[k]) != normalize(expect_values[k])]
+    if mismatched:
+        return "WAITING", detail + f", mismatch={','.join(mismatched)}"
+    return "READY", detail
+
+
+def compared_values(sync):
+    """status.sync.comparedTo.source.helm.valuesObject. 없으면 None."""
+    values = (((sync.get("comparedTo") or {}).get("source") or {}).get("helm") or {}).get("valuesObject")
+    return values if isinstance(values, dict) else None
+
+
+def describe_values(values, expect_values):
+    # 기대한 키만 보여 준다(값 전체를 Fail Cause에 싣지 않게)
+    if values is None:
+        return "-" if not expect_values else "no comparedTo valuesObject"
+    if not expect_values:
+        return "{}"
+    shown = {k: values[k] if k in values else "(missing)" for k in expect_values}
+    return json.dumps(shown, separators=(",", ":"), ensure_ascii=False)
+
+
+def normalize(value):
+    """값 비교용 정규화. ApplicationSet이 파일 값을 문자열이나 실수로 바꿔 넣을 수 있어(eventId 1e+06 등) 타입을 맞춘다.
+    bool·"true"/"false" → "true"/"false", 숫자·숫자 문자열 → 정수면 "1043"(실수 1043.0 포함), 그 밖 문자열은 그대로.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return number_text(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lower() in ("true", "false"):
+            return text.lower()
+        if NUMBER_PATTERN.fullmatch(text):
+            return number_text(float(text)) if any(c in text for c in ".eE") else str(int(text))
+        return value
+    if isinstance(value, dict):
+        return {k: normalize(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [normalize(v) for v in value]
+    return value
+
+
+def number_text(f):
+    return str(int(f)) if f.is_integer() else repr(f)
