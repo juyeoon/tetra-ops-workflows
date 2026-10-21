@@ -85,7 +85,7 @@ validate:
   tags: [general]
   extends: .terraform
   <<: *rules_mr_and_main
-  needs: [build-layers] # 레이어 zip 해시(filebase64sha256)
+  needs: [build-layers] # 레이어 zip 경로(filename). 교체 판단은 requirements 해시라 validate·plan은 zip 내용을 읽지 않는다
   script:
     - terraform fmt -check -recursive
     - terraform init -backend=false

@@ -1,2 +1,4 @@
 * text=auto
 *.sh text eol=lf
+# 레이어 requirements는 Terraform이 해시로 레이어 교체를 판단하므로 OS와 관계없이 LF로 둔다
+lambda/layers/*.txt text eol=lf

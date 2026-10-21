@@ -92,15 +92,32 @@ data "archive_file" "lambda" {
   output_path = "${local.build_dir}/functions/${each.key}.zip"
 }
 
+# 레이어는 빌드 입력(requirements, 빌드 스크립트, 아키텍처, 런타임)이 바뀔 때만 교체한다.
+# zip은 파이프라인마다 새로 빌드되고 하위 의존성 버전도 고정돼 있지 않아 바이트가 매번 달라지므로 zip 해시로는 판단하지 않는다.
+# source_code_hash는 provider에서 Optional+Computed라 직접 넣지 않고, 입력 해시가 바뀌면 replace_triggered_by로 교체한다.
+resource "terraform_data" "layer_inputs" {
+  for_each = local.lambda_layers
+
+  input = sha256(join("\n", [
+    filesha256("${local.repo_root}/lambda/layers/${each.key}.txt"),
+    filesha256("${local.repo_root}/scripts/build_layers.sh"),
+    var.lambda_architecture,
+    var.python_runtime,
+  ]))
+}
+
 resource "aws_lambda_layer_version" "deps" {
   for_each = local.lambda_layers
 
   layer_name               = "${local.wf_prefix}-${each.key}"
   description              = each.value
   filename                 = "${local.build_dir}/layers/${each.key}.zip"
-  source_code_hash         = filebase64sha256("${local.build_dir}/layers/${each.key}.zip")
   compatible_runtimes      = [var.python_runtime]
   compatible_architectures = [var.lambda_architecture]
+
+  lifecycle {
+    replace_triggered_by = [terraform_data.layer_inputs[each.key]]
+  }
 }
 
 # ---------- 역할 ----------
