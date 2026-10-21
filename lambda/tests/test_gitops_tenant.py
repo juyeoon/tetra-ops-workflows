@@ -1,4 +1,4 @@
-"""gitops_tenant 반영 판정 단위 테스트. GitLab·EKS·AWS는 부르지 않는다(boto3·kubernetes는 가짜 모듈)."""
+"""gitops_tenant 반영 판정(appStatus present = 앱 valuesObject) 단위 테스트. GitLab·EKS·AWS는 부르지 않는다(boto3·kubernetes는 가짜 모듈)."""
 import os
 import sys
 import types
@@ -39,49 +39,80 @@ SHA = "a" * 40
 NEWER = "b" * 40
 
 
-def app(sync="Synced", health="Healthy", revision=SHA, revisions=None):
-    s = {"status": sync}
-    if revision:
-        s["revision"] = revision
-    if revisions:
-        s["revisions"] = revisions
+TENANT_VALUES = {"tenantId": "wf5test00001"}
+
+
+def app(sync="Synced", health="Healthy", values=TENANT_VALUES, revision="0.1.0"):
+    """실제 tenant 앱 모양(10-21 kubectl 확인): 단일 소스, revision은 차트 버전, 값은 comparedTo valuesObject."""
+    s = {"status": sync, "revision": revision}
+    if values is not None:
+        s["comparedTo"] = {"source": {"chart": "tetra/charts/tenant", "targetRevision": "0.1.0",
+                                      "helm": {"releaseName": "tenant-wf5test00001", "valuesObject": values}}}
     return {"status": {"sync": s, "health": {"status": health}}}
 
 
 class JudgeAppTest(unittest.TestCase):
-    def judge(self, a, ancestor=False):
-        check = mock.Mock(return_value=ancestor)
-        state, detail = g.judge_app(a, SHA, check)
-        return state, detail, check
+    def judge(self, a, expect=TENANT_VALUES, accept=("Healthy",)):
+        return g.judge_app(a, expect, list(accept))
 
-    def test_ready_when_revision_matches_without_merge_base(self):
-        state, _, check = self.judge(app())
+    def test_ready_when_values_match(self):
+        state, detail = self.judge(app())
         self.assertEqual(state, "READY")
-        check.assert_not_called()
+        self.assertEqual(detail, 'sync=Synced, health=Healthy, values={"tenantId":"wf5test00001"}')
 
-    def test_ready_when_commit_is_ancestor(self):
-        state, detail, check = self.judge(app(revision=NEWER), ancestor=True)
-        self.assertEqual(state, "READY")
-        check.assert_called_once_with(NEWER)
-        self.assertIn("ancestor", detail)
+    def test_revision_is_not_compared(self):
+        # revision은 차트 버전이라 커밋 SHA와 같을 일이 없다. 값이 맞으면 READY
+        self.assertEqual(self.judge(app(revision="0.2.0"))[0], "READY")
 
-    def test_waiting_when_revision_differs_and_not_ancestor(self):
-        state, _, check = self.judge(app(revision=NEWER), ancestor=False)
+    def test_waiting_when_value_differs(self):
+        state, detail = self.judge(app(values={"tenantId": "other0000001"}))
         self.assertEqual(state, "WAITING")
-        check.assert_called_once_with(NEWER)
+        self.assertIn("mismatch=tenantId", detail)
+
+    def test_waiting_when_key_missing(self):
+        state, detail = self.judge(app(values={}))
+        self.assertEqual(state, "WAITING")
+        self.assertIn('"tenantId":"(missing)"', detail)
+
+    def test_waiting_when_compared_to_missing(self):
+        state, detail = self.judge(app(values=None))
+        self.assertEqual(state, "WAITING")
+        self.assertIn("no comparedTo valuesObject", detail)
+
+    def test_extra_values_are_ignored(self):
+        self.assertEqual(self.judge(app(values={"tenantId": "wf5test00001", "other": 1}))[0], "READY")
+
+    def test_type_differences_are_normalized(self):
+        values = {"eventId": "1043", "scaledUp": "true", "stockLoad": False, "big": "1e+06", "plan": "L"}
+        expect = {"eventId": 1043, "scaledUp": True, "stockLoad": "false", "big": 1000000, "plan": "L"}
+        self.assertEqual(self.judge(app(values=values), expect=expect)[0], "READY")
+
+    def test_bool_and_string_are_still_compared(self):
+        self.assertEqual(self.judge(app(values={"scaledUp": "false"}), expect={"scaledUp": True})[0], "WAITING")
+        self.assertEqual(self.judge(app(values={"eventId": "1044"}), expect={"eventId": 1043})[0], "WAITING")
+        self.assertEqual(self.judge(app(values={"plan": "l"}), expect={"plan": "L"})[0], "WAITING")
+
+    def test_suspended_only_when_accepted(self):
+        self.assertEqual(self.judge(app(health="Suspended"))[0], "WAITING")
+        self.assertEqual(self.judge(app(health="Suspended"), accept=("Suspended",))[0], "READY")
+
+    def test_healthy_not_accepted_when_only_suspended(self):
+        self.assertEqual(self.judge(app(), accept=("Suspended",))[0], "WAITING")
+
+    def test_wf12_accepts_suspended_and_healthy(self):
+        # WF1-2 acceptHealth: scaledUp false라 Suspended, 차트가 바뀌어 Healthy가 돼도 완료
+        for health in ("Suspended", "Healthy"):
+            self.assertEqual(self.judge(app(health=health), accept=("Suspended", "Healthy"))[0], "READY", health)
+        self.assertEqual(self.judge(app(health="Progressing"), accept=("Suspended", "Healthy"))[0], "WAITING")
 
     def test_degraded(self):
-        state, _, check = self.judge(app(sync="OutOfSync", health="Degraded"))
-        self.assertEqual(state, "DEGRADED")
-        check.assert_not_called()
+        self.assertEqual(self.judge(app(sync="OutOfSync", health="Degraded"))[0], "DEGRADED")
 
-    def test_degraded_even_if_synced_with_sha(self):
+    def test_degraded_even_if_synced_with_values(self):
         self.assertEqual(self.judge(app(health="Degraded"))[0], "DEGRADED")
 
     def test_waiting_when_progressing(self):
-        state, _, check = self.judge(app(health="Progressing"))
-        self.assertEqual(state, "WAITING")
-        check.assert_not_called()
+        self.assertEqual(self.judge(app(health="Progressing"))[0], "WAITING")
 
     def test_waiting_when_out_of_sync(self):
         self.assertEqual(self.judge(app(sync="OutOfSync"))[0], "WAITING")
@@ -89,8 +120,16 @@ class JudgeAppTest(unittest.TestCase):
     def test_waiting_when_status_empty(self):
         self.assertEqual(self.judge({})[0], "WAITING")
 
-    def test_multi_source_revisions(self):
-        self.assertEqual(self.judge(app(revision=None, revisions=["c" * 40, SHA]))[0], "READY")
+    def test_no_expect_values_checks_sync_and_health_only(self):
+        self.assertEqual(self.judge(app(values=None), expect={})[0], "READY")
+
+
+class NormalizeTest(unittest.TestCase):
+    def test_values(self):
+        cases = [(1, "1"), ("1", "1"), (1.0, "1"), ("1043.0", "1043"), ("1e+06", "1000000"), (True, "true"),
+                 ("True", "true"), (" false ", "false"), (1.5, "1.5"), ("L", "L"), ("k7f2m9qx4b1t", "k7f2m9qx4b1t")]
+        for value, want in cases:
+            self.assertEqual(g.normalize(value), want, value)
 
 
 class AppStatusTest(unittest.TestCase):
@@ -100,57 +139,53 @@ class AppStatusTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         p2 = mock.patch.object(g, "gitlab_session")
-        p2.start()
+        self.gitlab = p2.start()
         self.addCleanup(p2.stop)
+
+    def status(self, **kw):
+        return g.app_status("tenant-wf5test00001", kw.get("expect", TENANT_VALUES), kw.get("accept", ["Healthy"]))
 
     def test_app_not_found_is_waiting_without_patch(self):
         self.api.get_namespaced_custom_object.side_effect = FakeApiException(404)
-        self.assertEqual(g.app_status("tenant-x", SHA)["state"], "WAITING")
+        self.assertEqual(self.status()["state"], "WAITING")
         self.api.patch_namespaced_custom_object.assert_not_called()
 
     def test_other_api_error_raises(self):
         self.api.get_namespaced_custom_object.side_effect = FakeApiException(403)
         with self.assertRaises(FakeApiException):
-            g.app_status("tenant-x", SHA)
+            self.status()
 
     def test_waiting_patches_refresh(self):
         self.api.get_namespaced_custom_object.return_value = app(health="Progressing")
-        self.assertEqual(g.app_status("tenant-x", SHA)["state"], "WAITING")
+        self.assertEqual(self.status()["state"], "WAITING")
         body = self.api.patch_namespaced_custom_object.call_args.args[-1]
         self.assertEqual(body, {"metadata": {"annotations": {"argocd.argoproj.io/refresh": "normal"}}})
 
-    def test_ready_does_not_patch(self):
+    def test_ready_does_not_patch_or_call_gitlab(self):
         self.api.get_namespaced_custom_object.return_value = app()
-        self.assertEqual(g.app_status("tenant-x", SHA)["state"], "READY")
+        self.assertEqual(self.status()["state"], "READY")
         self.api.patch_namespaced_custom_object.assert_not_called()
+        self.gitlab.assert_not_called()
 
     def test_patch_uses_merge_patch_content_type(self):
         self.api.get_namespaced_custom_object.return_value = app(health="Progressing")
-        g.app_status("tenant-x", SHA)
+        self.status()
         kwargs = self.api.patch_namespaced_custom_object.call_args.kwargs
         self.assertEqual(kwargs["_content_type"], "application/merge-patch+json")
 
-    def test_multi_source_skips_unknown_sha_and_finds_ancestor(self):
-        # 차트 저장소 SHA는 GitLab이 몰라 404, ops-values SHA는 commitSha의 후손
-        chart_sha = "c" * 40
-        self.api.get_namespaced_custom_object.return_value = app(revision=None, revisions=[chart_sha, NEWER])
-        session = mock.Mock()
-        session.get.side_effect = [
-            mock.Mock(status_code=404),
-            mock.Mock(status_code=200, json=mock.Mock(return_value={"id": SHA})),
-        ]
-        g.gitlab_session.return_value = session
-        result = g.app_status("tenant-x", SHA)
-        self.assertEqual(result["state"], "READY")
-        refs = [c.kwargs["params"][1][1] for c in session.get.call_args_list]
-        self.assertEqual(refs, [chart_sha, NEWER])
+    def test_bad_inputs(self):
+        for kw in ({"expect": ["tenantId"]}, {"accept": []}, {"accept": "Healthy"}, {"accept": [1]}):
+            with self.assertRaises(ValueError):
+                self.status(**kw)
+        self.api.get_namespaced_custom_object.assert_not_called()
 
-    def test_multi_source_all_unknown_is_waiting(self):
-        self.api.get_namespaced_custom_object.return_value = app(revision=None, revisions=["c" * 40, "d" * 40])
-        session = mock.Mock()
-        session.get.return_value = mock.Mock(status_code=404)
-        g.gitlab_session.return_value = session
-        self.assertEqual(g.app_status("tenant-x", SHA)["state"], "WAITING")
+    def test_handler_defaults(self):
+        self.api.get_namespaced_custom_object.return_value = app(health="Suspended")
+        out = g.handler({"action": "appStatus", "appName": "tenant-wf5test00001", "expectValues": TENANT_VALUES}, None)
+        self.assertEqual(out["state"], "WAITING")  # 기본 acceptHealth는 Healthy만
+        out = g.handler({"action": "appStatus", "appName": "tenant-wf5test00001", "expectValues": TENANT_VALUES,
+                         "acceptHealth": ["Suspended"]}, None)
+        self.assertEqual(out["state"], "READY")
 
 
 class ClusterInfoTest(unittest.TestCase):
@@ -167,22 +202,6 @@ class ClusterInfoTest(unittest.TestCase):
                 "cluster": {"endpoint": "https://d.example", "certificateAuthority": {"data": "Q0E="}}}
             self.assertEqual(g.cluster_endpoint_and_ca(), ("https://d.example", "Q0E="))
             eks.describe_cluster.assert_called_once_with(name="tetra-dev")
-
-
-class MergeBaseTest(unittest.TestCase):
-    def session(self, status, body=None):
-        s = mock.Mock()
-        s.get.return_value = mock.Mock(status_code=status, json=mock.Mock(return_value=body))
-        return s
-
-    def test_ancestor(self):
-        self.assertTrue(g.is_ancestor(self.session(200, {"id": SHA}), SHA, NEWER))
-
-    def test_not_ancestor(self):
-        self.assertFalse(g.is_ancestor(self.session(200, {"id": "c" * 40}), SHA, NEWER))
-
-    def test_unknown_revision(self):
-        self.assertFalse(g.is_ancestor(self.session(404), SHA, NEWER))
 
 
 class CommitTest(unittest.TestCase):
@@ -300,14 +319,6 @@ class GitLabRetryTest(unittest.TestCase):
         self.s.post.return_value = mock.Mock(status_code=502)
         self.assertEqual(g.delete("tenants/dev/x.yaml", "m"), {"deleted": False, "commitSha": None})
         self.assertEqual(self.s.post.call_count, 1)
-        self.sleep.assert_called_once_with(1)
-
-    def test_merge_base_5xx_then_ancestor(self):
-        self.s.get.side_effect = [
-            mock.Mock(status_code=500),
-            mock.Mock(status_code=200, json=mock.Mock(return_value={"id": SHA})),
-        ]
-        self.assertTrue(g.is_ancestor(self.s, SHA, NEWER))
         self.sleep.assert_called_once_with(1)
 
 

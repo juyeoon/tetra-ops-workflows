@@ -344,7 +344,7 @@
           "States": {
             "CommitTenantValues": {
               "Type": "Task",
-              "Comment": "ops-values에 tenants/{env}/{tenant_id}.yaml(tenantId 하나) 커밋. GitLab과 EKS API는 VPC 안에서만 닿아 Lambda tetra-dev-wf-gitops가 처리. Lambda는 테넌트 전용이 아니어서 파일 경로·필드·메시지를 여기서 채워 넘긴다(fields는 Lambda가 YAML로 만든다). 내용이 같으면 커밋하지 않고 그 파일의 마지막 커밋 SHA를 돌려준다",
+              "Comment": "ops-values에 tenants/{env}/{tenant_id}.yaml(tenantId 하나) 커밋. GitLab과 EKS API는 VPC 안에서만 닿아 Lambda tetra-dev-wf-gitops가 처리. Lambda는 테넌트 전용이 아니어서 파일 경로·필드·메시지를 여기서 채워 넘긴다(fields는 Lambda가 YAML로 만든다). 내용이 같으면 커밋하지 않는다. 결과의 커밋 SHA는 쓰지 않는다(반영 확인은 앱 값으로, CheckTenantAppStatus)",
               "Resource": "arn:aws:states:::lambda:invoke",
               "Arguments": {
                 "FunctionName": "{% $gitopsLambdaArn %}",
@@ -379,9 +379,6 @@
                   "Next": "GitOpsFailed"
                 }
               ],
-              "Assign": {
-                "commitSha": "{% $states.result.Payload.commitSha %}"
-              },
               "Next": "RefreshTenantsAppSet"
             },
             "RefreshTenantsAppSet": {
@@ -429,14 +426,16 @@
             },
             "CheckTenantAppStatus": {
               "Type": "Task",
-              "Comment": "Application argocd/tenant-{tenant_id} 조회. READY = Synced + Healthy + 반영 커밋이 commitSha 포함, DEGRADED = Health Degraded, 그 밖은 WAITING(앱이 있으면 Lambda가 refresh도 건다)",
+              "Comment": "Application argocd/tenant-{tenant_id} 조회. READY = Synced + Healthy + 앱 status.sync.comparedTo.source.helm.valuesObject에 tenantId가 이 값(ApplicationSet tenants가 파일 값을 valuesObject로 넣음, sync.revision은 차트 버전이라 보지 않는다), DEGRADED = Health Degraded, 그 밖은 WAITING(앱이 있으면 Lambda가 refresh도 건다)",
               "Resource": "arn:aws:states:::lambda:invoke",
               "Arguments": {
                 "FunctionName": "{% $gitopsLambdaArn %}",
                 "Payload": {
                   "action": "appStatus",
                   "appName": "{% $argoAppName %}",
-                  "commitSha": "{% $commitSha %}"
+                  "expectValues": {
+                    "tenantId": "{% $tenantId %}"
+                  }
                 }
               },
               "Retry": [

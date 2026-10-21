@@ -31,6 +31,13 @@ function minus90(s) {
   const commit = await ev(br(2).CommitEventValues.Arguments, vars, {});
   expect('CommitEventValues fields', J(Object.keys(commit.Payload.fields)) === J(['eventId', 'tenantId', 'slug', 'trafficPlan', 'scaledUp', 'stockLoad', 'aggregate', 'frozen']) && commit.Payload.fields.eventId === 1043,
     J(commit.Payload.fields));
+  // 반영 확인은 커밋 SHA가 아니라 앱 valuesObject로: 파일에 쓴 값에서 frozen만 빼고, scaledUp: false라 Suspended(차트가 바뀌어도 되게 Healthy도)를 완료로 본다
+  const appCheck = await ev(br(2).CheckEventAppStatus.Arguments, vars, {});
+  const { frozen, ...written } = commit.Payload.fields;
+  expect('CheckEventAppStatus expectValues = 파일 값 − frozen', J(appCheck.Payload.expectValues) === J(written) && !('commitSha' in appCheck.Payload),
+    J(appCheck.Payload));
+  expect('CheckEventAppStatus acceptHealth = [Suspended, Healthy]', J(appCheck.Payload.acceptHealth) === J(['Suspended', 'Healthy']), J(appCheck.Payload.acceptHealth));
+  expect('CommitEventValues가 commitSha를 Assign하지 않음', !br(2).CommitEventValues.Assign);
   const json = await ev(S.WriteEventJson.Arguments, vars, {});
   expect('WriteEventJson key', json.Payload.key === 'events/live/1043/event.json');
   const kvs = await ev(S.PutEventKvs.Arguments, vars, {});

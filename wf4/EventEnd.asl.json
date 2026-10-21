@@ -6,7 +6,7 @@
   "States": {
     "Init": {
       "Type": "Pass",
-      "Comment": "입력({tenant_id, event_id, slug}, 재실행 때만 aggregate_run 2 이상)은 여기서만 읽는다. aggregateSet은 이벤트 파일에서 바꿀 필드만 담는다(aggregateRun은 입력에 있을 때만, 없으면 차트 기본 1)",
+      "Comment": "입력({tenant_id, event_id, slug}, 재실행 때만 aggregate_run 2 이상)은 여기서만 읽는다. aggregateSet은 이벤트 파일에서 바꿀 필드만 담는다(aggregateRun은 입력에 있을 때만, 없으면 차트 기본 1). aggregateExpect는 반영 확인(CheckAggregate)에서 앱 valuesObject와 비교할 값으로 aggregateSet에서 frozen만 뺀 것이다(frozen은 ApplicationSet이 syncPolicy로 쓰는 값)",
       "Assign": {
         "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $id := $in.event_id; $run := $in.aggregate_run; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', ($exists($run) ? ($type($run) = 'number' ? ($run >= 2 and $run = $floor($run)) : false) : true) ? '' : 'aggregate_run' ]; '' & $join($bad[$ != ''], ', ') ) %}",
         "eventId": "{% $type($states.input.event_id) = 'number' ? $states.input.event_id : null %}",
@@ -16,6 +16,7 @@
         "argoAppSetName": "events",
         "argoAppName": "{% 'event-' & $states.input.event_id %}",
         "aggregateSet": "{% ( $r := $states.input.aggregate_run; $merge([{ 'frozen': false, 'aggregate': true }, $type($r) = 'number' ? { 'aggregateRun': $r } : {}]) ) %}",
+        "aggregateExpect": "{% ( $r := $states.input.aggregate_run; $merge([{ 'aggregate': true }, $type($r) = 'number' ? { 'aggregateRun': $r } : {}]) ) %}",
         "kvsLambdaArn": "${kvs_lambda_arn}",
         "gitopsLambdaArn": "${gitops_lambda_arn}",
         "eventCheckLambdaArn": "${event_check_lambda_arn}"
@@ -251,9 +252,6 @@
           "Next": "GitOpsFailed"
         }
       ],
-      "Assign": {
-        "commitSha": "{% $states.result.Payload.commitSha %}"
-      },
       "Output": "{% $states.result.Payload %}",
       "Next": "RefreshForAggregate"
     },
@@ -303,14 +301,14 @@
     },
     "CheckAggregate": {
       "Type": "Task",
-      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = 집계 Job 완료(Healthy) + 반영 커밋이 commitSha 포함, DEGRADED = 집계 Job 실패",
+      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = Synced + 집계 Job 완료(Healthy) + 앱 comparedTo valuesObject가 aggregateExpect를 포함(frozen: false라 자동 Sync가 돌아와야 Synced가 된다), DEGRADED = 집계 Job 실패. TODO(첫 실행 확인): event 앱 valuesObject에 aggregate(·aggregateRun)가 그대로 들어가는지",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Arguments": {
         "FunctionName": "{% $gitopsLambdaArn %}",
         "Payload": {
           "action": "appStatus",
           "appName": "{% $argoAppName %}",
-          "commitSha": "{% $commitSha %}"
+          "expectValues": "{% $aggregateExpect %}"
         }
       },
       "Retry": [
@@ -453,7 +451,7 @@
     },
     "CheckAppRemoved": {
       "Type": "Task",
-      "Comment": "appStatus expect: absent. 앱이 없으면(404) READY, 있으면 WAITING(삭제 진행 중). 이 모드는 commitSha를 보지 않고 refresh 어노테이션도 붙이지 않는다",
+      "Comment": "appStatus expect: absent. 앱이 없으면(404) READY, 있으면 WAITING(삭제 진행 중). 이 모드는 값을 보지 않고 refresh 어노테이션도 붙이지 않는다",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Arguments": {
         "FunctionName": "{% $gitopsLambdaArn %}",
