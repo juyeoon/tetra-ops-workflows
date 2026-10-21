@@ -1,6 +1,6 @@
 # 모든 변수는 여기 둔다. description 끝의 [ ] 안은 "누가 주는지 · 인프라_값_목록.md 항목".
-# 다른 스택이 가진 값(VPC, 서브넷, GitLab 주소·SG, EKS 클러스터, 알람 SNS)은 변수가 아니라 remote_state.tf에서 읽는다.
-# 40-edge(아직 없음)가 만들 값은 terraform.tfvars에 "TODO"로 두고, 스택이 생기면 remote_state로 옮긴다.
+# 다른 스택이 가진 값(VPC, 서브넷, GitLab 주소·SG, EKS 클러스터, 알람 SNS, 40-edge의 KVS·배포·connection group·템플릿 버킷)은
+# 변수가 아니라 remote_state.tf에서 읽는다. GitLab 봇 토큰 금고는 secrets.tf에서 이름으로 조회한다.
 
 # ---------- 환경 ----------
 
@@ -22,39 +22,6 @@ variable "platform_domain" {
   default     = "tetraops.cloud"
 }
 
-# ---------- 40-edge 대기 (40-edge remote_state 후보, 키 tetra/dev/edge.tfstate 예상) ----------
-
-variable "kvs_arn" {
-  description = "공유 CloudFront KeyValueStore ARN. KVS Lambda 환경 변수 KVS_ARN과 IAM 리소스. 40-edge remote_state 후보 [인프라(40-edge) · KVS_ARN]"
-  type        = string
-
-  validation {
-    condition     = var.kvs_arn == "TODO" || can(regex("^arn:aws:cloudfront::[0-9]{12}:key-value-store/.+$", var.kvs_arn))
-    error_message = "kvs_arn은 \"TODO\" 또는 arn:aws:cloudfront::<계정>:key-value-store/<id> 형식이어야 한다."
-  }
-}
-
-variable "distribution_id" {
-  description = "multi-tenant distribution ID. ASL 자리표시자 distribution_id, distribution_arn은 이 값과 계정 ID로 계산. 40-edge remote_state 후보 [인프라(40-edge) · $${distribution_id}, $${distribution_arn}]"
-  type        = string
-}
-
-variable "connection_group_id" {
-  description = "CloudFront connection group ID. ASL 자리표시자 connection_group_id. 40-edge remote_state 후보 [인프라(40-edge) · $${connection_group_id}]"
-  type        = string
-}
-
-variable "connection_group_endpoint" {
-  description = "connection group 라우팅 엔드포인트(와일드카드 CNAME 값). ASL 자리표시자 connection_group_endpoint. 40-edge remote_state 후보 [인프라(40-edge) · $${connection_group_endpoint}]"
-  type        = string
-}
-
-variable "template_bucket_name" {
-  description = "이벤트 앱 빌드가 있는 템플릿 버킷. copy-template Lambda IAM(버킷 정책 없이 같은 계정 IAM만으로 읽음, 10-19). 40-edge remote_state 후보 [인프라(40-edge) · 템플릿 버킷]"
-  type        = string
-  default     = "tetra-templates-dev"
-}
-
 # ---------- GitOps ----------
 
 variable "gitlab_project" {
@@ -67,12 +34,6 @@ variable "gitlab_branch" {
   description = "ops-values 커밋·조회 브랜치. gitops Lambda 환경 변수 GITLAB_BRANCH. TODO: 실제 기본 브랜치 확인 [인프라(GitLab) · GITLAB_BRANCH]"
   type        = string
   default     = "main"
-}
-
-variable "gitlab_token_secret_name" {
-  description = "GitLab 봇 토큰(프로젝트 액세스 토큰, api)을 넣을 Secrets Manager 비밀 이름. 이 구성은 껍데기만 만들고 값은 사람이 넣는다. TODO: 이름 확정 [우리 · GITLAB_TOKEN_SECRET_ARN]"
-  type        = string
-  default     = "tetra/dev/ops/gitlab-bot-token"
 }
 
 # ---------- Lambda ----------

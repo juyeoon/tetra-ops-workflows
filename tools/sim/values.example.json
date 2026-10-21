@@ -1,6 +1,7 @@
 {
   "env": "dev",
   "platform_domain": "tetraops.cloud",
+  "template_bucket": "tetra-templates-dev",
   "schedule_group": "tetra-dev-events",
   "scheduler_role_arn": "arn:aws:iam::000000000000:role/tetra-dev-scheduler",
   "scheduler_dlq_arn": "arn:aws:sqs:ap-northeast-2:000000000000:tetra-dev-scheduler-dlq",
