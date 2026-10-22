@@ -49,6 +49,8 @@ def payload(**overrides):
         "bannerImagePath": "assets/banners/1043/banner.png",
         "endpointUrl": "https://www.a-corp.com/event",
         "layoutConfig": LAYOUT_STRING,
+        # WF1-2 Init이 계산해 넘긴다(MR B). Lambda는 형식과 startAt − 60분만 검사한다
+        "entryOpenAt": "2026-11-01T09:00:00+09:00",
     }
     p.update(overrides)
     return p
@@ -57,7 +59,7 @@ def payload(**overrides):
 def build(**overrides):
     p = payload(**overrides)
     return w.build_event_json(p["eventId"], p["name"], p["startAt"], p["endAt"], p["bannerImagePath"],
-                              p["endpointUrl"], p["layoutConfig"])
+                              p["endpointUrl"], p["layoutConfig"], p["entryOpenAt"])
 
 
 class WriteTest(unittest.TestCase):
@@ -110,13 +112,32 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(build(layoutConfig=dict(LAYOUT)), EXPECTED)
 
     def test_time_prefix_kept_verbatim(self):
-        doc = build(startAt="2026-11-01T10:07:09", endAt="2026-11-01T23:59:59")
+        doc = build(startAt="2026-11-01T10:07:09", endAt="2026-11-01T23:59:59", entryOpenAt="2026-11-01T09:07:09+09:00")
         self.assertEqual(doc["startAt"], "2026-11-01T10:07:09+09:00")
         self.assertEqual(doc["endAt"], "2026-11-01T23:59:59+09:00")
         self.assertEqual(doc["entryOpenAt"], "2026-11-01T09:07:09+09:00")
 
     def test_entry_open_crosses_midnight_and_month(self):
-        self.assertEqual(build(startAt="2026-11-01T00:30:00")["entryOpenAt"], "2026-10-31T23:30:00+09:00")
+        doc = build(startAt="2026-11-01T00:30:00", entryOpenAt="2026-10-31T23:30:00+09:00")
+        self.assertEqual(doc["entryOpenAt"], "2026-10-31T23:30:00+09:00")
+
+    def test_rejects_bad_entry_open_format(self):
+        # 오프셋 자릿수가 틀린 값, 오프셋 없음, UTC 등은 event.json에 쓰지 않는다
+        for bad in ("2026-11-01T09:00:00+009:00", "2026-11-01T09:00:00", "2026-11-01T09:00:00Z",
+                    "2026-11-01T00:00:00+00:00", "2026-11-01T09:00+09:00", "", None):
+            with self.assertRaises(w.InvalidEventData, msg=repr(bad)):
+                build(entryOpenAt=bad)
+
+    def test_rejects_entry_open_not_60_minutes_before(self):
+        for bad in ("2026-11-01T09:00:01+09:00", "2026-11-01T08:59:59+09:00", "2026-11-01T10:00:00+09:00"):
+            with self.assertRaises(w.InvalidEventData, msg=bad):
+                build(entryOpenAt=bad)
+
+    def test_handler_requires_entry_open_at(self):
+        p = payload()
+        del p["entryOpenAt"]
+        with self.assertRaises(KeyError):
+            w.handler(p, None)
 
     def test_rejects_bad_time_format(self):
         for bad in ("2026-11-01T10:00:00+09:00", "2026-11-01T10:00", "2026-11-01T10:00:00.000",

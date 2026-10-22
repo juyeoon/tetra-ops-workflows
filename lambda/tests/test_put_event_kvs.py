@@ -194,5 +194,57 @@ class GetTest(KvsTestCase):
             k.handler({"action": "put", "key": KEY}, None)
 
 
+class DeleteTest(KvsTestCase):
+    """WF4 정리 단계(MR B): ETag는 매번 새로, 키가 없으면 성공, 다른 eventId면 지우지 않고 실패."""
+
+    def expect_delete(self, etag, error=None):
+        params = {"KvsARN": ARN, "Key": KEY, "IfMatch": etag}
+        if error:
+            self.stub.add_client_error("delete_key", error, http_status_code=409 if error == "ConflictException" else 404,
+                                       expected_params=params)
+        else:
+            self.stub.add_response("delete_key", {"ItemCount": 0, "TotalSizeInBytes": 0, "ETag": etag + "-next"}, params)
+
+    def call(self, event_id=1043):
+        return k.handler({"action": "delete", "key": KEY, "eventId": event_id}, None)
+
+    def test_deletes_closed_key(self):
+        self.expect_describe("e1")
+        self.expect_get(kvs_value())
+        self.expect_delete("e1")
+        self.assertEqual(self.call(), {"key": KEY, "deleted": True})
+
+    def test_missing_key_is_success_without_delete(self):
+        self.expect_describe("e1")
+        self.expect_get(None)
+        self.assertEqual(self.call(), {"key": KEY, "deleted": False})
+
+    def test_other_event_is_not_deleted(self):
+        self.expect_describe("e1")
+        self.expect_get(kvs_value(event_id=999))
+        with self.assertRaises(k.KvsKeyConflict):
+            self.call()
+
+    def test_conflict_rereads_with_new_etag(self):
+        self.expect_describe("e1")
+        self.expect_get(kvs_value())
+        self.expect_delete("e1", error="ConflictException")
+        self.expect_describe("e2")
+        self.expect_get(kvs_value())
+        self.expect_delete("e2")
+        self.assertEqual(self.call(), {"key": KEY, "deleted": True})
+        self.sleep.assert_called_once()
+
+    def test_deleted_by_another_run_between_read_and_delete(self):
+        self.expect_describe("e1")
+        self.expect_get(kvs_value())
+        self.expect_delete("e1", error="ResourceNotFoundException")
+        self.assertEqual(self.call(), {"key": KEY, "deleted": False})
+
+    def test_rejects_non_integer_event_id(self):
+        with self.assertRaises(ValueError):
+            self.call(event_id="1043")
+
+
 if __name__ == "__main__":
     unittest.main()

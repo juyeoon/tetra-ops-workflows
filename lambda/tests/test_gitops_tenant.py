@@ -276,6 +276,56 @@ class MultiSourceTest(unittest.TestCase):
         api.patch_namespaced_custom_object.assert_not_called()
 
 
+class AutoSyncTest(unittest.TestCase):
+    """WF2-2 동결 확인: frozen: true면 ApplicationSet이 앱 spec.syncPolicy.automated를 뺀다(values에는 안 보임)."""
+
+    def frozen_app(self, automated):
+        a = event3_app(values={**EVENT3_VALUES, "scaledUp": True, "stockLoad": True}, health="Healthy")
+        a["spec"] = {"syncPolicy": {"automated": {"prune": True, "selfHeal": True}} if automated else {"syncOptions": []}}
+        return a
+
+    def judge(self, a, expect_auto_sync):
+        return g.judge_app(a, {"scaledUp": True, "stockLoad": True}, ["Healthy"], expect_auto_sync)
+
+    def test_frozen_when_automated_removed(self):
+        state, detail = self.judge(self.frozen_app(False), False)
+        self.assertEqual(state, "READY")
+        self.assertIn("autoSync=off", detail)
+
+    def test_waiting_while_automated_still_on(self):
+        state, detail = self.judge(self.frozen_app(True), False)
+        self.assertEqual(state, "WAITING")
+        self.assertIn("autoSync=on", detail)
+
+    def test_expect_on(self):
+        self.assertEqual(self.judge(self.frozen_app(True), True)[0], "READY")
+        self.assertEqual(self.judge(self.frozen_app(False), True)[0], "WAITING")
+
+    def test_not_checked_by_default(self):
+        state, detail = self.judge(self.frozen_app(True), None)
+        self.assertEqual(state, "READY")
+        self.assertNotIn("autoSync", detail)
+
+    def test_missing_spec_counts_as_off(self):
+        self.assertEqual(self.judge(event3_app(values={**EVENT3_VALUES, "scaledUp": True, "stockLoad": True},
+                                               health="Healthy"), False)[0], "READY")
+
+    def test_values_still_required(self):
+        a = self.frozen_app(False)
+        a["status"]["sync"]["comparedTo"]["sources"][0]["helm"]["valuesObject"]["scaledUp"] = False
+        self.assertEqual(self.judge(a, False)[0], "WAITING")
+
+    def test_handler_passes_option_and_rejects_non_bool(self):
+        api = mock.Mock()
+        api.get_namespaced_custom_object.return_value = self.frozen_app(False)
+        with mock.patch.object(g, "custom_objects_api", return_value=api):
+            out = g.handler({"action": "appStatus", "appName": "event-3", "expectValues": {"scaledUp": True},
+                             "expectAutoSync": False}, None)
+            self.assertEqual(out["state"], "READY")
+            with self.assertRaises(ValueError):
+                g.handler({"action": "appStatus", "appName": "event-3", "expectAutoSync": "false"}, None)
+
+
 class ClusterInfoTest(unittest.TestCase):
     def test_env_values_skip_describe_cluster(self):
         with mock.patch.multiple(g, EKS_ENDPOINT="https://eks.example", EKS_CA_DATA="Q0E="), \

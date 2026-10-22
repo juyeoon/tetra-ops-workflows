@@ -51,15 +51,29 @@ class CopyTest(unittest.TestCase):
         })
 
     def test_copies_all_pages_with_relative_paths(self):
+        # MR B: 목록을 끝까지 읽고 app-assets/를 먼저, index.html을 마지막에 복사한다(예전에는 페이지마다 바로 복사)
         self.expect_list([obj("apps/coupon/"), obj("apps/coupon/index.html")], next_token="t1")
-        self.expect_copy("apps/coupon/index.html", "events/live/1043/index.html")
         self.expect_list([obj("apps/coupon/app-assets/index-abc.js")], token="t1")
         self.expect_copy("apps/coupon/app-assets/index-abc.js", "events/live/1043/app-assets/index-abc.js")
+        self.expect_copy("apps/coupon/index.html", "events/live/1043/index.html")
         result = c.handler({
             "action": "copy", "sourceBucket": SRC, "sourcePrefix": "apps/coupon/",
             "destBucket": DEST, "destPrefix": "events/live/1043/",
         }, None)
         self.assertEqual(result, {"copiedCount": 2})
+
+    def test_index_html_is_copied_last(self):
+        self.expect_list([obj("apps/coupon/app-assets/a.js"), obj("apps/coupon/favicon.ico"),
+                          obj("apps/coupon/index.html"), obj("apps/coupon/z.txt"),
+                          obj("apps/coupon/app-assets/index.html")])
+        # 루트 index.html만 뒤로. 하위 폴더의 index.html과 그 밖의 파일은 목록 순서 그대로
+        for rel in ("app-assets/a.js", "favicon.ico", "z.txt", "app-assets/index.html", "index.html"):
+            self.expect_copy("apps/coupon/" + rel, "events/live/1043/" + rel)
+        result = c.handler({
+            "action": "copy", "sourceBucket": SRC, "sourcePrefix": "apps/coupon/",
+            "destBucket": DEST, "destPrefix": "events/live/1043/",
+        }, None)
+        self.assertEqual(result, {"copiedCount": 5})
 
     def test_empty_template_raises(self):
         self.expect_list([])
