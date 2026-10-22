@@ -1,5 +1,5 @@
 {
-  "Comment": "WF4 이벤트 종료. hosting_end_at에 EventBridge Scheduler(event-end-{event_id})가 시작한다. KVS 닫기(active·entryOpen false) → 닫힘 확인 → 이벤트 파일 읽기 → (열린 적 있으면) 동결 해제 + 집계 Job → 파일 삭제 → 앱 삭제 확인. S3 live 폴더와 KVS 키는 남긴다. Console 리스너가 hosting → ENDED·event → EXPIRED / hosting → END_FAILED를 기록한다",
+  "Comment": "WF4 이벤트 종료. hosting_end_at에 EventBridge Scheduler(event-end-{event_id})가 시작한다. KVS 닫기(active·entryOpen false) → 닫힘 확인 → 이벤트 파일 읽기 → (열린 적 있으면) 동결 해제 + 집계 Job → 파일 삭제 → 앱 삭제 확인 → KVS 키 삭제(MR B). S3 live 폴더는 남긴다. Console 리스너가 hosting → ENDED·event → EXPIRED / hosting → END_FAILED를 기록한다",
   "QueryLanguage": "JSONata",
   "TimeoutSeconds": 3600,
   "StartAt": "Init",
@@ -301,7 +301,7 @@
     },
     "CheckAggregate": {
       "Type": "Task",
-      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = Synced + 집계 Job 완료(Healthy) + 앱 comparedTo valuesObject가 aggregateExpect를 포함(frozen: false라 자동 Sync가 돌아와야 Synced가 된다), DEGRADED = 집계 Job 실패. TODO(첫 실행 확인): event 앱 valuesObject에 aggregate(·aggregateRun)가 그대로 들어가는지",
+      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = Synced + 집계 Job 완료(Healthy) + 앱 comparedTo valuesObject가 aggregateExpect를 포함(frozen: false라 자동 Sync가 돌아와야 Synced가 된다), DEGRADED = 집계 Job 실패. event 앱은 다중 소스라 값은 comparedTo.sources[]의 차트 소스 helm.valuesObject에 있다(aggregate·aggregateRun 포함, 10-22 확인)",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Arguments": {
         "FunctionName": "{% $gitopsLambdaArn %}",
@@ -495,7 +495,7 @@
       "Choices": [
         {
           "Condition": "{% $states.input.state = 'READY' %}",
-          "Next": "EventEnded"
+          "Next": "DeleteEventKvs"
         },
         {
           "Condition": "{% $states.input.state = 'WAITING' and $removeCheckCount < 20 %}",
@@ -514,9 +514,46 @@
       "Error": "{% $states.input.Error %}",
       "Cause": "{% $failedState & ': ' & $states.input.Cause %}"
     },
+    "DeleteEventKvs": {
+      "Type": "Task",
+      "Comment": "KVS 키 {slug}.{tenant_id}를 지운다(Lambda tetra-dev-wf-kvs action delete, 인수인계 2차 3절 '정리 때 delete-key'). 앱 삭제 확인 뒤라 발급 API가 이미 내려가 있다. ETag는 Lambda가 매번 새로 읽고, 키가 없으면(재실행) 성공, 키가 다른 eventId면 지우지 않고 KvsKeyConflict로 실패한다. 키가 없어도 라우터는 active: false와 같은 404를 낸다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $kvsLambdaArn %}",
+        "Payload": {
+          "action": "delete",
+          "key": "{% $kvsKey %}",
+          "eventId": "{% $eventId %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "DeleteEventKvs"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "KvsFailed"
+        }
+      ],
+      "Output": "{% $states.result.Payload %}",
+      "Next": "EventEnded"
+    },
     "EventEnded": {
       "Type": "Succeed",
-      "Comment": "S3 live 폴더와 KVS 키(active: false)는 남긴다. 라우터가 404를 내므로 보이지 않는다. TODO(미정): 보관·정리 정책"
+      "Comment": "S3 live 폴더는 남긴다(오리진 경로가 KVS 키로 정해지므로 키가 없으면 보이지 않는다). TODO(미정): live 폴더 보관·정리 정책"
     }
   }
 }

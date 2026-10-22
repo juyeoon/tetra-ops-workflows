@@ -6,9 +6,9 @@
   "States": {
     "Init": {
       "Type": "Pass",
-      "Comment": "입력은 여기서만 읽는다. 자리표시자는 배포 때 환경별 값으로 치환된다. 입력이 틀려도 여기서 실패하지 않도록 문자열 값은 '' & 로 만들고 파생 값은 형식이 맞을 때만 계산한다. inputErrors는 형식이 틀린 입력 키 목록(쉼표 구분, 모두 맞으면 빈 문자열)이고 ValidateInput이 이것으로 분기한다. 배너 확장자 규칙(마지막 경로 조각이 이름.확장자, 확장자는 영문·숫자)은 write_event_json.py의 BANNER_PATH_PATTERN과 같다",
+      "Comment": "입력은 여기서만 읽는다. 자리표시자는 배포 때 환경별 값으로 치환된다. 입력이 틀려도 여기서 실패하지 않도록 문자열 값은 '' & 로 만들고 파생 값은 형식이 맞을 때만 계산한다. inputErrors는 형식이 틀린 입력 키 목록(쉼표 구분, 모두 맞으면 빈 문자열)이고 ValidateInput이 이것으로 분기한다. 배너 확장자는 png·jpg·jpeg·gif·webp(대소문자 무시)만 받고 bannerContentType을 정한다(배너 복사가 REPLACE라 Content-Type을 직접 넣어야 함). hosting_start_at은 start_at − 90분(event-open 스케줄) 이전이어야 한다(WF2-1이 늦으면 WF2-2 health가 404 closed로 실패, MR B 2-17). entryOpenAt = start_at − 60분(+09:00)은 여기서 한 번만 계산해 event.json(WriteEventJson)과 event-open 스케줄 입력 entry_open_at(WF2-2 입장 시각)에 같은 값으로 넘긴다",
       "Assign": {
-        "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $nonEmpty := function($v) { $str($v) ? $length($trim($v)) > 0 : false }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $dt := /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$/; $id := $in.event_id; $lc := $in.layout_config; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', $nonEmpty($in.template_file_path) ? '' : 'template_file_path', $like($in.banner_image_path, /^(.*\\/)?[^\\/]+\\.[A-Za-z0-9]+$/) ? '' : 'banner_image_path', $in.traffic_plan_code in ['S', 'M', 'L', 'XL'] ? '' : 'traffic_plan_code', $like($in.hosting_start_at, $dt) ? '' : 'hosting_start_at', $like($in.start_at, $dt) ? '' : 'start_at', $like($in.end_at, $dt) ? '' : 'end_at', $like($in.hosting_end_at, $dt) ? '' : 'hosting_end_at', $nonEmpty($in.name) ? '' : 'name', $nonEmpty($in.endpoint_url) ? '' : 'endpoint_url', ($str($lc) ? $length($trim($lc)) > 0 : ($type($lc) = 'object' ? $count($keys($lc)) > 0 : false)) ? '' : 'layout_config' ]; '' & $join($bad[$ != ''], ', ') ) %}",
+        "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $nonEmpty := function($v) { $str($v) ? $length($trim($v)) > 0 : false }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $dt := /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$/; $id := $in.event_id; $lc := $in.layout_config; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', $nonEmpty($in.template_file_path) ? '' : 'template_file_path', $like($in.banner_image_path, /^(.*\\/)?[^\\/]+\\.(png|jpg|jpeg|gif|webp)$/i) ? '' : 'banner_image_path', $in.traffic_plan_code in ['S', 'M', 'L', 'XL'] ? '' : 'traffic_plan_code', $like($in.hosting_start_at, $dt) ? (($like($in.start_at, $dt) ? $toMillis($in.hosting_start_at & '+09:00') <= $toMillis($in.start_at & '+09:00') - 5400000 : true) ? '' : 'hosting_start_at') : 'hosting_start_at', $like($in.start_at, $dt) ? '' : 'start_at', $like($in.end_at, $dt) ? '' : 'end_at', $like($in.hosting_end_at, $dt) ? '' : 'hosting_end_at', $nonEmpty($in.name) ? '' : 'name', $nonEmpty($in.endpoint_url) ? '' : 'endpoint_url', ($str($lc) ? $length($trim($lc)) > 0 : ($type($lc) = 'object' ? $count($keys($lc)) > 0 : false)) ? '' : 'layout_config' ]; '' & $join($bad[$ != ''], ', ') ) %}",
         "tenantId": "{% '' & $states.input.tenant_id %}",
         "eventId": "{% $type($states.input.event_id) = 'number' ? $states.input.event_id : null %}",
         "slug": "{% '' & $states.input.slug %}",
@@ -20,6 +20,8 @@
         "startAt": "{% '' & $states.input.start_at %}",
         "endAt": "{% '' & $states.input.end_at %}",
         "hostingEndAt": "{% '' & $states.input.hosting_end_at %}",
+        "bannerContentType": "{% ( $p := $states.input.banner_image_path; $e := $type($p) = 'string' ? $lowercase($string($match($p, /\\.([A-Za-z0-9]+)$/).groups[0])) : ''; $lookup({ 'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp' }, $e) ? $lookup({ 'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp' }, $e) : '' ) %}",
+        "entryOpenAt": "{% ( $s := $states.input.start_at; ($type($s) = 'string' ? $contains($s, /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$/) : false) ? $fromMillis($toMillis($s & '+09:00') - 3600000, '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]', '+0900') & '+09:00' : '' ) %}",
         "eventOpenScheduleAt": "{% ( $s := $states.input.start_at; ($type($s) = 'string' ? $contains($s, /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$/) : false) ? $fromMillis($toMillis($s & '+09:00') - 5400000, '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]', '+0900') : '' ) %}",
         "eventName": "{% '' & $states.input.name %}",
         "endpointUrl": "{% '' & $states.input.endpoint_url %}",
@@ -118,12 +120,15 @@
           "States": {
             "CopyEventBanner": {
               "Type": "Task",
-              "Comment": "assets/banners/{event_id}/banner.{ext} → events/live/{event_id}/banner.{ext}. 오리진 경로가 /events/live라 원본은 CloudFront로 보이지 않는다. 메타데이터는 원본 그대로(MetadataDirective 기본 COPY). 덮어쓰기라 재실행해도 같다",
+              "Comment": "assets/banners/{event_id}/banner.{ext} → events/live/{event_id}/banner.{ext}. 오리진 경로가 /events/live라 원본은 CloudFront로 보이지 않는다. 메타데이터는 바꾼다(MetadataDirective REPLACE): Cache-Control은 event.json·index.html과 같은 public, max-age=0, s-maxage=60, Content-Type은 Init의 bannerContentType(인수인계 2차 5절, MR B). 태그는 TaggingDirective 기본 COPY로 그대로. 덮어쓰기라 재실행해도 같다",
               "Resource": "arn:aws:states:::aws-sdk:s3:copyObject",
               "Arguments": {
                 "Bucket": "{% $storageBucketName %}",
                 "CopySource": "{% $storageBucketName & '/' & $bannerImagePath %}",
-                "Key": "{% $liveFolder & 'banner.' & $bannerExt %}"
+                "Key": "{% $liveFolder & 'banner.' & $bannerExt %}",
+                "MetadataDirective": "REPLACE",
+                "CacheControl": "public, max-age=0, s-maxage=60",
+                "ContentType": "{% $bannerContentType %}"
               },
               "Catch": [
                 {
@@ -239,7 +244,7 @@
             },
             "CheckEventAppStatus": {
               "Type": "Task",
-              "Comment": "Application argocd/{argoAppName} 조회. READY = Synced + health Suspended 또는 Healthy(scaledUp: false라 KEDA ScaledObject가 일시정지되어 앱 전체가 Suspended, 인수인계 JYP 3-3. Healthy도 받는다: 차트가 바뀌어 scaledUp: false 앱이 Healthy가 돼도 끝까지 기다리지 않게) + 앱 comparedTo valuesObject가 CommitEventValues에 쓴 값을 포함. DEGRADED = Health Degraded, 그 밖은 WAITING(앱이 있으면 Lambda가 refresh도 건다). frozen은 ApplicationSet이 syncPolicy로 쓰는 값이라 비교하지 않는다. TODO(첫 실행 확인): event 앱도 tenant 앱처럼 파일 값이 valuesObject에 그대로 들어가는지(키 이름·trafficPlan 변환 여부). 없는 키가 있으면 expectValues에서 뺀다. 앱 이름(가정 event-{event_id})",
+              "Comment": "Application argocd/{argoAppName} 조회. READY = Synced + health Suspended 또는 Healthy(scaledUp: false라 KEDA ScaledObject가 일시정지되어 앱 전체가 Suspended, 인수인계 JYP 3-3. Healthy도 받는다: 차트가 바뀌어 scaledUp: false 앱이 Healthy가 돼도 끝까지 기다리지 않게) + 앱 comparedTo valuesObject가 CommitEventValues에 쓴 값을 포함. DEGRADED = Health Degraded, 그 밖은 WAITING(앱이 있으면 Lambda가 refresh도 건다). frozen은 ApplicationSet이 syncPolicy로 쓰는 값이라 비교하지 않는다. event 앱은 다중 소스(ECR 차트 + infra-k8s ref)라 값은 comparedTo.sources[]의 차트 소스 helm.valuesObject에 있고 eventId는 문자열(\"3\")이다(10-22 approve-3 확인, Lambda가 정규화해 비교). 앱 이름 event-{event_id}",
               "Resource": "arn:aws:states:::lambda:invoke",
               "Arguments": {
                 "FunctionName": "{% $gitopsLambdaArn %}",
@@ -331,7 +336,7 @@
     },
     "WriteEventJson": {
       "Type": "Task",
-      "Comment": "events/live/{event_id}/event.json 생성·업로드(Lambda tetra-dev-wf-event-json). 템플릿 복사가 끝난 뒤에 쓴다(가이드 순서). 입력 형식·layout 검증 실패는 InvalidEventData라 재시도하지 않는다. 같은 키에 덮어쓰므로 재실행해도 같다",
+      "Comment": "events/live/{event_id}/event.json 생성·업로드(Lambda tetra-dev-wf-event-json). 템플릿 복사가 끝난 뒤에 쓴다(가이드 순서). entryOpenAt은 Init이 계산한 값(event-open 스케줄 entry_open_at과 같은 값)을 넘기고 Lambda는 형식·60분만 검사한다. 입력 형식·layout 검증 실패는 InvalidEventData라 재시도하지 않는다. 같은 키에 덮어쓰므로 재실행해도 같다",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Arguments": {
         "FunctionName": "{% $eventJsonLambdaArn %}",
@@ -345,7 +350,8 @@
           "endAt": "{% $endAt %}",
           "bannerImagePath": "{% $bannerImagePath %}",
           "endpointUrl": "{% $endpointUrl %}",
-          "layoutConfig": "{% $layoutConfig %}"
+          "layoutConfig": "{% $layoutConfig %}",
+          "entryOpenAt": "{% $entryOpenAt %}"
         }
       },
       "Retry": [
@@ -423,7 +429,7 @@
     "CreateSchedules": {
       "Type": "Map",
       "Comment": "이후 단계 스케줄 3개. hosting-start = hosting_start_at → WF2-1, event-open = start_at − 90분(Init의 eventOpenScheduleAt) → WF2-2, event-end = hosting_end_at → WF4. 항목 안에서는 바깥 변수를 바꿀 수 없어 branchFailedState를 쓴다",
-      "Items": "{% [ { 'name': 'hosting-start-' & $eventId, 'at': $hostingStartAt, 'target': $hostingStartSfnArn }, { 'name': 'event-open-' & $eventId, 'at': $eventOpenScheduleAt, 'target': $eventOpenSfnArn }, { 'name': 'event-end-' & $eventId, 'at': $hostingEndAt, 'target': $eventEndSfnArn } ] %}",
+      "Items": "{% [ { 'name': 'hosting-start-' & $eventId, 'at': $hostingStartAt, 'target': $hostingStartSfnArn }, { 'name': 'event-open-' & $eventId, 'at': $eventOpenScheduleAt, 'target': $eventOpenSfnArn, 'extra': { 'entry_open_at': $entryOpenAt } }, { 'name': 'event-end-' & $eventId, 'at': $hostingEndAt, 'target': $eventEndSfnArn } ] %}",
       "ItemProcessor": {
         "ProcessorConfig": {
           "Mode": "INLINE"
@@ -432,7 +438,7 @@
         "States": {
           "CreateEventSchedule": {
             "Type": "Task",
-            "Comment": "at() 시각은 Asia/Seoul로 해석. 실행 후 스케줄 자동 삭제. 이미 있으면(재실행) ConflictException을 성공으로 본다(에러 이름은 첫 실행 때 확인). 시각이 지나서 나는 ValidationException은 실패. Target Input은 문자열이어야 해서 $string(). 스케줄러가 상태 머신을 끝내 시작하지 못하면 1시간·20회 재시도 뒤 DLQ에 기록이 남는다(기본값 24시간·185회는 시각이 중요한 작업에 너무 김). TODO(미정): WF2·WF4가 더 필요한 값은 그 상태 머신이 정할 때 늘린다",
+            "Comment": "at() 시각은 Asia/Seoul로 해석. 실행 후 스케줄 자동 삭제. 이미 있으면(재실행) ConflictException을 성공으로 본다(에러 이름은 첫 실행 때 확인). 시각이 지나서 나는 ValidationException은 실패. Target Input은 문자열이어야 해서 $string(). 스케줄러가 상태 머신을 끝내 시작하지 못하면 1시간·20회 재시도 뒤 DLQ에 기록이 남는다(기본값 24시간·185회는 시각이 중요한 작업에 너무 김). Input은 {tenant_id, event_id, slug}에 항목의 extra를 합친다: event-open만 entry_open_at(WF2-2가 이 시각까지 기다렸다 입장을 연다, MR B)",
             "Resource": "arn:aws:states:::aws-sdk:scheduler:createSchedule",
             "Arguments": {
               "Name": "{% $states.input.name %}",
@@ -446,7 +452,7 @@
               "Target": {
                 "Arn": "{% $states.input.target %}",
                 "RoleArn": "{% $schedulerRoleArn %}",
-                "Input": "{% $string({ 'tenant_id': $tenantId, 'event_id': $eventId, 'slug': $slug }) %}",
+                "Input": "{% $string($merge([{ 'tenant_id': $tenantId, 'event_id': $eventId, 'slug': $slug }, $exists($states.input.extra) ? $states.input.extra : {}])) %}",
                 "DeadLetterConfig": {
                   "Arn": "{% $schedulerDlqArn %}"
                 },

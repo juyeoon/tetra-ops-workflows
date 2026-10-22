@@ -2,10 +2,14 @@
 
 WF1-2(승인 후 이벤트 등록)의 PrepareEventAssets [0] 브랜치가 부른다. 원본 아래 객체를 상대 경로 그대로
 대상 아래로 copy_object 한다(MetadataDirective=COPY라 CI가 붙인 Content-Type·Cache-Control이 유지된다).
+목록을 끝까지 읽은 뒤 해시 파일(app-assets/ 등)을 먼저, 루트 index.html을 마지막에 복사한다. 새 index.html이
+아직 없는 JS를 가리키지 않게 하려는 것으로 템플릿 업로드 job과 같은 순서다(인수인계 2차 2-3·5절, MR B).
 대상에 이미 있는 객체는 덮어쓰고, 원본에 없는 대상 객체는 지우지 않는다. 그래서 다시 실행해도 같다.
 VPC 밖.
 """
 import boto3
+
+ENTRY_FILE = "index.html"
 
 s3 = boto3.client("s3")
 
@@ -31,21 +35,21 @@ def copy(source_bucket, source_prefix, dest_bucket, dest_prefix):
     check_prefix("sourcePrefix", source_prefix)
     check_prefix("destPrefix", dest_prefix)
 
-    copied = 0
+    keys = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=source_bucket, Prefix=source_prefix):
         for obj in page.get("Contents", []):
-            key = obj["Key"]
             # 콘솔이 만드는 폴더 표시 객체(크기 0, "/"로 끝남)는 복사하지 않는다
-            if key.endswith("/"):
-                continue
-            s3.copy_object(
-                Bucket=dest_bucket,
-                Key=dest_prefix + key[len(source_prefix):],
-                CopySource={"Bucket": source_bucket, "Key": key},
-                MetadataDirective="COPY",
-            )
-            copied += 1
-
-    if copied == 0:
+            if not obj["Key"].endswith("/"):
+                keys.append(obj["Key"])
+    if not keys:
         raise TemplateEmpty(f"no objects under s3://{source_bucket}/{source_prefix}")
-    return {"copiedCount": copied}
+
+    # sorted는 안정 정렬이라 그 밖의 파일은 목록 순서를 유지하고 index.html만 뒤로 간다
+    for key in sorted(keys, key=lambda k: k[len(source_prefix):] == ENTRY_FILE):
+        s3.copy_object(
+            Bucket=dest_bucket,
+            Key=dest_prefix + key[len(source_prefix):],
+            CopySource={"Bucket": source_bucket, "Key": key},
+            MetadataDirective="COPY",
+        )
+    return {"copiedCount": len(keys)}

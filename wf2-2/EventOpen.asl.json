@@ -1,15 +1,17 @@
 {
-  "Comment": "WF2-2 이벤트 준비. start_at − 90분에 EventBridge Scheduler(event-open-{event_id})가 시작한다. 이벤트 파일 scaledUp·stockLoad(+ frozen 해제) → ApplicationSet refresh → 앱 반영 대기(API·Redis 기동, 재고 Job 완료 포함) → KVS entryOpen: true → health 확인 → frozen: true. health가 실패하면 entryOpen을 되돌리고 원래 실패로 끝낸다. Console 리스너가 event SCHEDULED → OPEN / OPEN_FAILED를 기록한다",
+  "Comment": "WF2-2 이벤트 준비. start_at − 90분에 EventBridge Scheduler(event-open-{event_id})가 시작한다. 이벤트 파일 scaledUp·stockLoad(+ frozen 해제) → ApplicationSet refresh → 앱 반영 대기(API·Redis 기동, 재고 Job 완료 포함) → frozen: true → 동결 확인(앱 자동 Sync 꺼짐) → entry_open_at(start_at − 60분)까지 대기 → KVS entryOpen: true → health 확인. 동결 확인이 안 되면 입장을 열지 않고 실패, health가 실패하면 entryOpen을 되돌리고 원래 실패로 끝낸다(MR B). Console 리스너가 event SCHEDULED → OPEN / OPEN_FAILED를 기록한다",
   "QueryLanguage": "JSONata",
   "TimeoutSeconds": 3600,
   "StartAt": "Init",
   "States": {
     "Init": {
       "Type": "Pass",
-      "Comment": "입력({tenant_id, event_id, slug}, 재실행 때만 stock_load_run 2 이상)은 여기서만 읽는다. scaleUpSet은 이벤트 파일에서 바꿀 필드만 담는다. scaleUpExpect는 반영 확인(CheckEventApp)에서 앱 valuesObject와 비교할 값으로 scaleUpSet에서 frozen만 뺀 것이다(frozen은 ApplicationSet이 syncPolicy로 쓰는 값). frozen: false는 동결 뒤 재실행이면 ArgoCD가 새 커밋을 반영하도록 넣는다(첫 실행에서는 이미 false라 바뀌지 않음). stockLoadRun은 입력에 있을 때만(없으면 차트 기본 1)",
+      "Comment": "입력({tenant_id, event_id, slug, entry_open_at}, 재실행 때만 stock_load_run 2 이상)은 여기서만 읽는다. entry_open_at은 WF1-2가 event-open 스케줄에 넣은 입장 시각(start_at − 60분, YYYY-MM-DDTHH:mm:ss+09:00, event.json entryOpenAt과 같은 값)이고 필수다. 형식이 틀리거나 없는 날짜면(같은 형식으로 되돌려 비교) InvalidInput. entryOpenWaitUntil은 WaitEntryOpen용 UTC 시각. scaleUpSet은 이벤트 파일에서 바꿀 필드만 담는다. scaleUpExpect는 반영 확인(CheckEventApp)에서 앱 valuesObject와 비교할 값으로 scaleUpSet에서 frozen만 뺀 것이다(frozen은 ApplicationSet이 syncPolicy로 쓰는 값). frozen: false는 동결 뒤 재실행이면 ArgoCD가 새 커밋을 반영하도록 넣는다(첫 실행에서는 이미 false라 바뀌지 않음). stockLoadRun은 입력에 있을 때만(없으면 차트 기본 1)",
       "Assign": {
-        "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $id := $in.event_id; $run := $in.stock_load_run; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', ($exists($run) ? ($type($run) = 'number' ? ($run >= 2 and $run = $floor($run)) : false) : true) ? '' : 'stock_load_run' ]; '' & $join($bad[$ != ''], ', ') ) %}",
+        "inputErrors": "{% ( $in := $states.input; $str := function($v) { $type($v) = 'string' }; $like := function($v, $re) { $str($v) ? $contains($v, $re) : false }; $id := $in.event_id; $run := $in.stock_load_run; $bad := [ $like($in.tenant_id, /^[a-z0-9]{12}$/) ? '' : 'tenant_id', ($type($id) = 'number' ? ($id > 0 and $id = $floor($id)) : false) ? '' : 'event_id', $like($in.slug, /^[a-z0-9]{8}$/) ? '' : 'slug', ($exists($run) ? ($type($run) = 'number' ? ($run >= 2 and $run = $floor($run)) : false) : true) ? '' : 'stock_load_run', ($like($in.entry_open_at, /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\+09:00$/) ? $fromMillis($toMillis($in.entry_open_at), '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]', '+0900') & '+09:00' = $in.entry_open_at : false) ? '' : 'entry_open_at' ]; '' & $join($bad[$ != ''], ', ') ) %}",
         "eventId": "{% $type($states.input.event_id) = 'number' ? $states.input.event_id : null %}",
+        "freezeCheckCount": 0,
+        "entryOpenWaitUntil": "{% ( $e := $states.input.entry_open_at; ($type($e) = 'string' ? $contains($e, /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\+09:00$/) : false) ? $fromMillis($toMillis($e), '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]Z') : '' ) %}",
         "kvsKey": "{% $states.input.slug & '.' & $states.input.tenant_id %}",
         "healthUrl": "{% 'https://' & $states.input.slug & '.' & $states.input.tenant_id & '.${platform_domain}/api/issuance/health' %}",
         "opsValuesFilePath": "{% 'events/${env}/' & $states.input.event_id & '.yaml' %}",
@@ -25,7 +27,7 @@
     },
     "ValidateInput": {
       "Type": "Choice",
-      "Comment": "tenant_id 12자, event_id 양의 정수, slug 8자, stock_load_run은 있으면 2 이상 정수. 검사식은 Init의 inputErrors 한곳에 둔다",
+      "Comment": "tenant_id 12자, event_id 양의 정수, slug 8자, stock_load_run은 있으면 2 이상 정수, entry_open_at 필수(YYYY-MM-DDTHH:mm:ss+09:00). 검사식은 Init의 inputErrors 한곳에 둔다",
       "Choices": [
         {
           "Condition": "{% $inputErrors = '' %}",
@@ -123,7 +125,7 @@
     },
     "CheckEventApp": {
       "Type": "Task",
-      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = Synced + Healthy(재고 Job 완료 포함) + 앱 comparedTo valuesObject가 scaleUpExpect를 포함, DEGRADED = Job 실패 등. TODO(첫 실행 확인): event 앱 valuesObject에 scaledUp·stockLoad(·stockLoadRun)가 그대로 들어가는지. 그 밖은 WAITING(Lambda가 앱에 refresh도 건다). TODO(미정): 앱 이름(가정 event-{event_id})",
+      "Comment": "Application argocd/{argoAppName} 조회(appStatus). READY = Synced + Healthy(재고 Job 완료 포함) + 앱 comparedTo valuesObject가 scaleUpExpect를 포함, DEGRADED = Job 실패 등. event 앱은 다중 소스라 값은 comparedTo.sources[]의 차트 소스 helm.valuesObject에 있다(scaledUp·stockLoad·stockLoadRun 포함, 10-22 확인). 그 밖은 WAITING(Lambda가 앱에 refresh도 건다). 앱 이름 event-{event_id}",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Arguments": {
         "FunctionName": "{% $gitopsLambdaArn %}",
@@ -167,7 +169,7 @@
       "Choices": [
         {
           "Condition": "{% $states.input.state = 'READY' %}",
-          "Next": "OpenEntry"
+          "Next": "FreezeEvent"
         },
         {
           "Condition": "{% $states.input.state = 'DEGRADED' %}",
@@ -188,7 +190,7 @@
     "EventAppDegraded": {
       "Type": "Fail",
       "Error": "EventAppDegraded",
-      "Cause": "{% 'IsEventAppReady: 앱 ' & $argoAppName & ' Degraded, ' & $states.input.detail & ', 확인 ' & $appCheckCount & '회' %}"
+      "Cause": "{% ($freezeCheckCount > 0 ? 'IsFrozen' : 'IsEventAppReady') & ': 앱 ' & $argoAppName & ' Degraded, ' & $states.input.detail & ', 확인 ' & ($freezeCheckCount > 0 ? $freezeCheckCount : $appCheckCount) & '회' %}"
     },
     "EventAppTimedOut": {
       "Type": "Fail",
@@ -295,7 +297,7 @@
       "Choices": [
         {
           "Condition": "{% $states.input.state = 'READY' %}",
-          "Next": "FreezeEvent"
+          "Next": "EventOpened"
         },
         {
           "Condition": "{% $states.input.state = 'FAILED' %}",
@@ -365,7 +367,7 @@
     },
     "FreezeEvent": {
       "Type": "Task",
-      "Comment": "gitops patch frozen: true(그 이벤트 앱의 자동 배포만 끔). 반영을 기다리지 않는다: 동결은 ApplicationSet이 앱의 자동 Sync를 끄는 것이라 확인할 값 변화가 없다. TODO(미정): frozen 적용 방식 인프라 확인. 실패하면 이벤트는 이미 열려 있으나 Fail(OPEN_FAILED)로 두고 KVS는 되돌리지 않는다(운영자 판단)",
+      "Comment": "gitops patch frozen: true(그 이벤트 앱의 자동 배포만 끔). 입장을 열기 전에 한다(진행 중 이벤트에 이미지 태그 등이 반영되지 않게, 인수인계 JYP 3-4). 실패하면 입장을 아직 열지 않았으므로 GitOpsFailed(OPEN_FAILED)로 끝낸다",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Arguments": {
         "FunctionName": "{% $gitopsLambdaArn %}",
@@ -401,7 +403,122 @@
         }
       ],
       "Output": "{% $states.result.Payload %}",
-      "Next": "EventOpened"
+      "Next": "RefreshFrozenAppSet"
+    },
+    "RefreshFrozenAppSet": {
+      "Type": "Task",
+      "Comment": "frozen은 ApplicationSet이 앱의 spec.syncPolicy.automated를 빼는 것으로 적용된다. ApplicationSet argocd/events를 refresh해 바로 반영되게 한다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "refreshAppSet",
+          "appSetName": "{% $argoAppSetName %}"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "RefreshFrozenAppSet"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "freezeCheckCount": 0
+      },
+      "Output": {},
+      "Next": "WaitFrozen"
+    },
+    "WaitFrozen": {
+      "Type": "Wait",
+      "Seconds": 15,
+      "Next": "CheckFrozen"
+    },
+    "CheckFrozen": {
+      "Type": "Task",
+      "Comment": "Application argocd/{argoAppName} 조회(appStatus expectAutoSync: false). READY = Synced + Healthy + valuesObject가 scaleUpExpect를 포함 + spec.syncPolicy.automated 없음(동결됨). values로는 동결이 보이지 않아 spec을 본다. WAITING이면 Lambda가 앱 refresh도 건다",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "{% $gitopsLambdaArn %}",
+        "Payload": {
+          "action": "appStatus",
+          "appName": "{% $argoAppName %}",
+          "expectValues": "{% $scaleUpExpect %}",
+          "expectAutoSync": false
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Assign": {
+            "failedState": "CheckFrozen"
+          },
+          "Output": "{% $states.errorOutput %}",
+          "Next": "GitOpsFailed"
+        }
+      ],
+      "Assign": {
+        "freezeCheckCount": "{% $freezeCheckCount + 1 %}"
+      },
+      "Output": "{% $states.result.Payload %}",
+      "Next": "IsFrozen"
+    },
+    "IsFrozen": {
+      "Type": "Choice",
+      "Comment": "15초 x 20회 = 최대 5분 대기. 동결이 확인되지 않으면 입장을 열지 않고 실패(OPEN_FAILED). DEGRADED는 바로 실패",
+      "Choices": [
+        {
+          "Condition": "{% $states.input.state = 'READY' %}",
+          "Next": "WaitEntryOpen"
+        },
+        {
+          "Condition": "{% $states.input.state = 'DEGRADED' %}",
+          "Next": "EventAppDegraded"
+        },
+        {
+          "Condition": "{% $states.input.state = 'WAITING' and $freezeCheckCount < 20 %}",
+          "Next": "WaitFrozen"
+        }
+      ],
+      "Default": "FreezeTimedOut"
+    },
+    "FreezeTimedOut": {
+      "Type": "Fail",
+      "Error": "FreezeTimedOut",
+      "Cause": "{% 'IsFrozen: 앱 ' & $argoAppName & ' 상태 ' & $states.input.state & ' (' & $states.input.detail & '), 확인 ' & $freezeCheckCount & '회 (5분 초과), 입장 열지 않음' %}"
+    },
+    "WaitEntryOpen": {
+      "Type": "Wait",
+      "Comment": "입장 시각(entry_open_at = start_at − 60분, KST)까지 기다린다. 이미 지났으면(스케줄이 늦게 시작) 바로 넘어간다. Timestamp는 Init에서 UTC로 바꾼 값",
+      "Timestamp": "{% $entryOpenWaitUntil %}",
+      "Next": "OpenEntry"
     },
     "EventOpened": {
       "Type": "Succeed"

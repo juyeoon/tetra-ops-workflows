@@ -69,6 +69,11 @@ async function run(asl, input, mocks = {}) {
       data = s.Output !== undefined ? await ev(s.Output, vars, { input: data }) : data;
       vars = nv; name = s.Next;
     } else if (s.Type === 'Wait') {
+      // 기다리지는 않는다. Timestamp 식은 계산해 calls.waits에 남긴다(WF2-2 WaitEntryOpen 확인용)
+      if (s.Timestamp !== undefined) {
+        calls.waits = calls.waits || {};
+        calls.waits[name] = await ev(s.Timestamp, vars, { input: data });
+      }
       name = s.Next;
     } else if (s.Type === 'Choice') {
       let next = s.Default, rule = null;

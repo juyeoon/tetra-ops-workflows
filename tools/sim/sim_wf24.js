@@ -1,5 +1,6 @@
 // WF2-1 HostingStart · WF2-2 EventOpen · WF4 EventEnd를 가짜 Task 결과로 끝까지 실행해 경로를 확인한다(AWS 호출 없음).
 // 정상 경로, health 실패 세 경로와 CloseEntry 되돌림, HasEventFile 세 갈래, CloseEvent Catch, 대기 횟수 초과, 틀린 입력.
+// MR B: WF2-2 동결 확인 → T-60 대기 → 입장, WF4 KVS 키 삭제, WF2-2 entry_open_at 필수.
 const { loadValues, loadAsl, loadJson, run, reporter } = require('./lib');
 
 const { file, values } = loadValues();
@@ -15,6 +16,8 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
 (async () => {
   const HS = loadAsl('wf2-1/HostingStart.asl.json', values), EO = loadAsl('wf2-2/EventOpen.asl.json', values), EE = loadAsl('wf4/EventEnd.asl.json', values);
   const base = loadJson('wf2-1/HostingStart.input.json');
+  // WF2-2는 entry_open_at이 필수다(event-open 스케줄 입력). 다른 두 흐름은 이 키를 보지 않는다
+  const openBase = loadJson('wf2-2/EventOpen.input.json');
 
   console.log('=== WF2-1 HostingStart ===');
   let r = await run(HS, base, { OpenHosting: [KVS_OK], CheckPageOpen: [page('WAITING', 404), page('READY')] });
@@ -35,7 +38,8 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
     ScaleUpEvent: [patchOk('a'.repeat(40))], RefreshEventsAppSet: [{}],
     CheckEventApp: [{ state: 'WAITING', detail: 'health=Progressing' }, appOk],
     OpenEntry: [KVS_OK], CheckHealth: [page('WAITING', 503, 'gate entry-closed'), page('READY', 200, 'data.eventId matches')],
-    FreezeEvent: [patchOk('b'.repeat(40))],
+    FreezeEvent: [patchOk('b'.repeat(40))], RefreshFrozenAppSet: [{}],
+    CheckFrozen: [{ state: 'WAITING', detail: 'autoSync=on' }, { state: 'READY', detail: 'autoSync=off' }],
   };
   r = await run(EO, loadJson('wf2-2/EventOpen.input.json'), happy);
   expect('정상 → EventOpened', r.end === 'EventOpened', collapse(r.trail));
@@ -45,6 +49,16 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
   console.log('     OpenEntry args     ', J(r.calls.args.OpenEntry[0].Payload));
   console.log('     CheckHealth args   ', J(r.calls.args.CheckHealth[0].Payload));
   console.log('     FreezeEvent args   ', J(r.calls.args.FreezeEvent[0].Payload));
+  console.log('     CheckFrozen args   ', J(r.calls.args.CheckFrozen[0].Payload));
+  const idx = (x) => r.trail.indexOf(x);
+  expect('순서: 앱 준비 → FreezeEvent → 동결 확인 → WaitEntryOpen → OpenEntry → health → EventOpened',
+    idx('IsEventAppReady') < idx('FreezeEvent') && idx('FreezeEvent') < idx('CheckFrozen') && idx('IsFrozen') < idx('WaitEntryOpen')
+      && idx('WaitEntryOpen') < idx('OpenEntry') && idx('OpenEntry') < idx('CheckHealth') && r.end === 'EventOpened', collapse(r.trail));
+  expect('CheckFrozen = appStatus expectAutoSync false + scaleUpExpect',
+    J(r.calls.args.CheckFrozen[0].Payload) === J({ action: 'appStatus', appName: 'event-1043', expectValues: { scaledUp: true, stockLoad: true }, expectAutoSync: false }),
+    J(r.calls.args.CheckFrozen[0].Payload));
+  expect('WaitEntryOpen Timestamp = entry_open_at의 UTC(2026-11-01T09:00:00+09:00 → 00:00:00Z)',
+    r.calls.waits && r.calls.waits.WaitEntryOpen === '2026-11-01T00:00:00Z', J(r.calls.waits));
   expect('CheckEventApp expectValues = set − frozen, acceptHealth 기본(없음), commitSha 없음',
     J(r.calls.args.CheckEventApp[0].Payload) === J({ action: 'appStatus', appName: 'event-1043', expectValues: { scaledUp: true, stockLoad: true } }),
     J(r.calls.args.CheckEventApp[0].Payload));
@@ -64,7 +78,7 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
     r = await run(EO, loadJson('wf2-2/EventOpen.input.json'), { ...toHealth, CheckHealth: health, CloseEntry: [KVS_OK] });
     const closeArgs = r.calls.args.CloseEntry ? r.calls.args.CloseEntry[0].Payload : null;
     expect(`${label} → CloseEntry → HealthCheckFailed, Error ${err}`,
-      r.end === 'HealthCheckFailed' && r.trail.includes('CloseEntry') && r.error === err && causeRe.test(r.cause) && !r.trail.includes('FreezeEvent'),
+      r.end === 'HealthCheckFailed' && r.trail.includes('CloseEntry') && r.error === err && causeRe.test(r.cause) && r.trail.indexOf('FreezeEvent') < r.trail.indexOf('OpenEntry'),
       `cause="${r.cause}"`);
     expect(`    CloseEntry가 entryOpen: false를 씀`, closeArgs && closeArgs.entryOpen === false && closeArgs.action === 'patch', J(closeArgs));
     r = await run(EO, loadJson('wf2-2/EventOpen.input.json'), { ...toHealth, CheckHealth: health,
@@ -73,12 +87,20 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
       r.end === 'HealthCheckFailed' && r.error === err && causeRe.test(r.cause.split(' / CloseEntry')[0]) && r.cause.includes(' / CloseEntry: entryOpen을 되돌리지 못함 ConflictException: '),
       `cause="${r.cause}"`);
   }
+  r = await run(EO, openBase, { ...happy, CheckFrozen: () => ({ state: 'WAITING', detail: 'autoSync=on' }) });
+  expect('동결 안 됨 → 20회 뒤 FreezeTimedOut, 입장 열지 않음',
+    r.end === 'FreezeTimedOut' && r.error === 'FreezeTimedOut' && r.calls.CheckFrozen === 20 && !r.trail.includes('OpenEntry') && /^IsFrozen: .*확인 20회 \(5분 초과\), 입장 열지 않음$/.test(r.cause), r.cause);
+  r = await run(EO, openBase, { ...happy, CheckFrozen: [{ state: 'DEGRADED', detail: 'health=Degraded' }] });
+  expect('동결 확인 중 DEGRADED → EventAppDegraded(Cause IsFrozen), 입장 안 함',
+    r.end === 'EventAppDegraded' && !r.trail.includes('OpenEntry') && r.cause.startsWith('IsFrozen: '), r.cause);
+  r = await run(EO, openBase, { ...happy, FreezeEvent: [{ error: 'GitLabTransientError', cause: 'GitLab 502' }] });
+  expect('FreezeEvent 실패 → GitOpsFailed, 입장 안 함·되돌림 없음',
+    r.end === 'GitOpsFailed' && r.cause === 'FreezeEvent: GitLab 502' && !r.trail.includes('OpenEntry') && !r.trail.includes('CloseEntry'), r.cause);
   r = await run(EO, loadJson('wf2-2/EventOpen.input.json'), { ...happy, CheckEventApp: [{ state: 'DEGRADED', detail: 'health=Degraded' }] });
-  expect('재고 Job 실패 DEGRADED → EventAppDegraded(OpenEntry 안 함)', r.end === 'EventAppDegraded' && !r.trail.includes('OpenEntry'), r.cause);
+  expect('재고 Job 실패 DEGRADED → EventAppDegraded(OpenEntry 안 함, Cause IsEventAppReady)',
+    r.end === 'EventAppDegraded' && !r.trail.includes('OpenEntry') && r.cause.startsWith('IsEventAppReady: '), r.cause);
   r = await run(EO, loadJson('wf2-2/EventOpen.input.json'), { ...happy, ScaleUpEvent: [{ error: 'EventFileNotFound', cause: 'file not found: events/dev/1043.yaml' }] });
   expect('이벤트 파일 없음 → GitOpsFailed', r.end === 'GitOpsFailed' && r.error === 'EventFileNotFound', r.cause);
-  r = await run(EO, loadJson('wf2-2/EventOpen.input.json'), { ...happy, FreezeEvent: [{ error: 'GitLabTransientError', cause: 'GitLab 502' }] });
-  expect('FreezeEvent 실패 → GitOpsFailed(CloseEntry 안 함)', r.end === 'GitOpsFailed' && !r.trail.includes('CloseEntry'), r.cause);
 
   console.log('\n=== WF4 EventEnd ===');
   const fileWith = (fields) => ({ exists: true, fields });
@@ -88,13 +110,23 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
     CheckAggregate: [{ state: 'WAITING', detail: 'Progressing' }, appOk],
     DeleteEventFile: [{ deleted: true, commitSha: 'd'.repeat(40) }], RefreshEventsAppSet: [{}],
     CheckAppRemoved: [{ state: 'WAITING', detail: 'app deleting' }, { state: 'READY', detail: 'app not found' }],
+    DeleteEventKvs: [{ key: 'a8k2m9x3.k7f2m9qx4b1t', deleted: true }],
   };
   r = await run(EE, loadJson('wf4/EventEnd.input.json'), { ...endBase, ReadEventFile: [fileWith({ eventId: 1043, scaledUp: true, frozen: true })] });
   expect('그 밖(scaledUp true) → StartAggregate → … → EventEnded',
     r.end === 'EventEnded' && ['StartAggregate', 'RefreshForAggregate', 'DeleteEventFile', 'CheckAppRemoved'].every((x) => r.trail.includes(x)), collapse(r.trail));
-  for (const st of ['CloseEvent', 'CheckClosed', 'ReadEventFile', 'StartAggregate', 'RefreshForAggregate', 'CheckAggregate', 'DeleteEventFile', 'RefreshEventsAppSet', 'CheckAppRemoved']) {
+  for (const st of ['CloseEvent', 'CheckClosed', 'ReadEventFile', 'StartAggregate', 'RefreshForAggregate', 'CheckAggregate', 'DeleteEventFile', 'RefreshEventsAppSet', 'CheckAppRemoved', 'DeleteEventKvs']) {
     console.log(`     ${st.padEnd(20)}`, J(r.calls.args[st][0].Payload));
   }
+  expect('CloseEvent = active·entryOpen false(eventId 유지)',
+    J(r.calls.args.CloseEvent[0].Payload) === J({ action: 'patch', key: 'a8k2m9x3.k7f2m9qx4b1t', eventId: 1043, active: false, entryOpen: false }), J(r.calls.args.CloseEvent[0].Payload));
+  expect('앱 삭제 확인 뒤 DeleteEventKvs(kvs delete) → EventEnded',
+    J(r.calls.args.DeleteEventKvs[0].Payload) === J({ action: 'delete', key: 'a8k2m9x3.k7f2m9qx4b1t', eventId: 1043 })
+      && r.trail.indexOf('IsAppRemoved') < r.trail.indexOf('DeleteEventKvs') && r.end === 'EventEnded', collapse(r.trail));
+  r = await run(EE, loadJson('wf4/EventEnd.input.json'), { ...endBase, ReadEventFile: [fileWith({ scaledUp: true })], DeleteEventKvs: [{ key: 'k', deleted: false }] });
+  expect('키가 이미 없음(deleted false) → EventEnded', r.end === 'EventEnded', collapse(r.trail));
+  r = await run(EE, loadJson('wf4/EventEnd.input.json'), { ...endBase, ReadEventFile: [fileWith({ scaledUp: true })], DeleteEventKvs: [kvsErr('KvsKeyConflict', 'key a8k2m9x3.k7f2m9qx4b1t belongs to eventId 999, not 1043')] });
+  expect('키가 다른 eventId → KvsFailed(지우지 않음)', r.end === 'KvsFailed' && r.error === 'KvsKeyConflict' && r.cause.startsWith('DeleteEventKvs: '), r.cause);
   expect('CheckAggregate expectValues = set − frozen, commitSha 없음',
     J(r.calls.args.CheckAggregate[0].Payload) === J({ action: 'appStatus', appName: 'event-1043', expectValues: { aggregate: true } }),
     J(r.calls.args.CheckAggregate[0].Payload));
@@ -135,6 +167,16 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
     'stock_load_run 1': { ...base, stock_load_run: 1 }, 'stock_load_run "2"': { ...base, stock_load_run: '2' },
     'aggregate_run 2.5': { ...base, aggregate_run: 2.5 }, 'aggregate_run null': { ...base, aggregate_run: null },
   };
+  // entry_open_at: WF2-2만 본다(필수). 다른 흐름은 무시
+  const badEntry = {
+    'entry_open_at 없음': base, 'entry_open_at +009:00': { ...base, entry_open_at: '2026-11-01T09:00:00+009:00' },
+    'entry_open_at Z': { ...base, entry_open_at: '2026-11-01T00:00:00Z' }, 'entry_open_at 오프셋 없음': { ...base, entry_open_at: '2026-11-01T09:00:00' },
+    'entry_open_at 2월 30일': { ...base, entry_open_at: '2026-02-30T09:00:00+09:00' }, 'entry_open_at 숫자': { ...base, entry_open_at: 1 },
+  };
+  for (const [label, inp] of Object.entries(badEntry)) {
+    const rr = await run(EO, inp, {});
+    expect(`WF2-2 ${label} → InvalidInput(entry_open_at)`, rr.end === 'InvalidInput' && rr.cause === 'ValidateInput: 형식이 틀린 입력 키: entry_open_at', rr.cause);
+  }
   for (const [label, inp] of Object.entries(bad)) {
     const outs = [];
     for (const [nm, asl] of [['WF2-1', HS], ['WF2-2', EO], ['WF4', EE]]) {
@@ -147,7 +189,7 @@ const page = (state, status = 200, detail = '') => ({ state, status, detail });
   // 다른 흐름의 선택 키는 무시
   r = await run(HS, { ...base, stock_load_run: 'x' }, { OpenHosting: [KVS_OK], CheckPageOpen: [page('READY')] });
   expect('WF2-1은 stock_load_run을 보지 않음', r.end === 'HostingStarted');
-  r = await run(EO, { ...base, aggregate_run: 'x' }, happy);
+  r = await run(EO, { ...openBase, aggregate_run: 'x' }, happy);
   expect('WF2-2는 aggregate_run을 보지 않음', r.end === 'EventOpened');
 
   finish();

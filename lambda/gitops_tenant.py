@@ -64,7 +64,8 @@ def handler(event, context):
         expect = event.get("expect", "present")
         if expect == "present":
             return app_status(
-                event["appName"], event.get("expectValues", {}), event.get("acceptHealth", DEFAULT_ACCEPT_HEALTH)
+                event["appName"], event.get("expectValues", {}), event.get("acceptHealth", DEFAULT_ACCEPT_HEALTH),
+                event.get("expectAutoSync"),
             )
         if expect == "absent":
             return app_absence(event["appName"])
@@ -312,7 +313,9 @@ def refresh_app_set(app_set_name):
     return {}
 
 
-def app_status(app_name, expect_values, accept_health):
+def app_status(app_name, expect_values, accept_health, expect_auto_sync=None):
+    if expect_auto_sync is not None and not isinstance(expect_auto_sync, bool):
+        raise ValueError("expectAutoSync must be a boolean")
     if not isinstance(expect_values, dict):
         raise ValueError("expectValues must be an object")
     if not isinstance(accept_health, list) or not accept_health or not all(isinstance(h, str) for h in accept_health):
@@ -325,7 +328,7 @@ def app_status(app_name, expect_values, accept_health):
             return {"state": "WAITING", "detail": "app not found"}
         raise
 
-    state, detail = judge_app(app, expect_values, accept_health)
+    state, detail = judge_app(app, expect_values, accept_health, expect_auto_sync)
     if state == "WAITING":
         patch_annotation(api, "applications", app_name, "argocd.argoproj.io/refresh", "normal")
     return {"state": state, "detail": detail}
@@ -347,7 +350,7 @@ def app_absence(app_name):
     return {"state": "WAITING", "detail": "app deleting" if deleting else "app still exists"}
 
 
-def judge_app(app, expect_values, accept_health):
+def judge_app(app, expect_values, accept_health, expect_auto_sync=None):
     """Application 상태로 READY / WAITING / DEGRADED를 정한다.
 
     READY = sync Synced + health가 accept_health 중 하나 + comparedTo의 valuesObject(compared_values)가
@@ -356,6 +359,8 @@ def judge_app(app, expect_values, accept_health):
     sync.revision은 차트 버전("0.1.0")이라 ops-values 커밋 SHA로는 판정할 수 없다. comparedTo는 ArgoCD가
     마지막으로 비교한 원하는 상태이고, Synced는 실제 리소스가 그것과 같다는 뜻이다.
     단일 소스(tenant 앱)·다중 소스(event 앱) 모두 compared_values가 비교할 valuesObject를 고른다.
+    expect_auto_sync를 주면 spec.syncPolicy.automated가 있는지(True)/없는지(False)도 맞아야 READY다.
+    frozen은 values가 아니라 ApplicationSet이 이 필드를 빼는 것으로 적용되므로(인수인계 JYP 3-3) 동결 확인(WF2-2)에 쓴다.
     """
     status = app.get("status", {})
     sync = status.get("sync", {})
@@ -363,6 +368,9 @@ def judge_app(app, expect_values, accept_health):
     health = status.get("health", {}).get("status", "Unknown")
     values = compared_values(sync)
     detail = f"sync={sync_status}, health={health}, values={describe_values(values, expect_values)}"
+    auto_sync = bool(((app.get("spec") or {}).get("syncPolicy") or {}).get("automated"))
+    if expect_auto_sync is not None:
+        detail += f", autoSync={'on' if auto_sync else 'off'}"
 
     # Degraded는 기다려도 바뀌지 않으므로 다른 조건보다 먼저 본다
     if health == "Degraded":
@@ -374,6 +382,8 @@ def judge_app(app, expect_values, accept_health):
     mismatched = [k for k in expect_values if k not in values or normalize(values[k]) != normalize(expect_values[k])]
     if mismatched:
         return "WAITING", detail + f", mismatch={','.join(mismatched)}"
+    if expect_auto_sync is not None and auto_sync != expect_auto_sync:
+        return "WAITING", detail
     return "READY", detail
 
 

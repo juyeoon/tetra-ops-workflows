@@ -1,6 +1,6 @@
 """tetra-{env}-wf-kvs: CloudFront KeyValueStore의 이벤트 키 {slug}.{tenant_id}를 쓴다.
 
-WF1-2(init), WF2-1(patch active: true), WF2-2(patch entryOpen: true), WF4(patch active: false)가 같이 쓴다.
+WF1-2(init), WF2-1(patch active: true), WF2-2(patch entryOpen: true), WF4(patch active·entryOpen: false → delete)가 같이 쓴다.
 값은 {"eventId": N, "active": bool, "entryOpen": bool}이고 PutKey는 부분 수정이 없어 세 필드를 항상 다 쓴다.
 
 통째로 쓰는 put action은 두지 않는다. 스케줄 순서가 뒤바뀌면(WF2-1이 WF2-2보다 늦게 실행) 덮어쓰기가
@@ -41,6 +41,8 @@ def handler(event, context):
     if action == "patch":
         fields = {f: event[f] for f in ("active", "entryOpen") if f in event}
         return patch(event["key"], event["eventId"], fields)
+    if action == "delete":
+        return delete(event["key"], event["eventId"])
     if action == "get":
         # DescribeKeyValueStore를 먼저 불러, KVS_ARN이 틀린 것을 "키 없음"(null)으로 착각하지 않게 한다
         return {"key": event["key"], "value": read_with_etag(event["key"])[1]}
@@ -81,6 +83,25 @@ def patch(key, event_id, fields):
         }
         put(key, value, etag)
         return {"key": key, "value": value}
+
+    return with_conflict_retry(attempt)
+
+
+def delete(key, event_id):
+    """WF4 정리: 키를 지운다. 없으면 지운 것과 같으므로 성공(deleted=False). 다른 eventId면 지우지 않고 KvsKeyConflict."""
+    check_event_id(event_id)
+
+    def attempt():
+        etag, current = read_with_etag(key)
+        if current is None:
+            return {"key": key, "deleted": False}
+        check_same_event(key, current, event_id)
+        try:
+            kvs.delete_key(KvsARN=KVS_ARN, Key=key, IfMatch=etag)
+        except kvs.exceptions.ResourceNotFoundException:
+            # 읽은 뒤 다른 실행이 먼저 지웠다(스케줄러 중복 실행)
+            return {"key": key, "deleted": False}
+        return {"key": key, "deleted": True}
 
     return with_conflict_retry(attempt)
 

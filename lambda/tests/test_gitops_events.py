@@ -206,14 +206,14 @@ class AppAbsenceTest(unittest.TestCase):
             g.handler({"action": "appStatus", "appName": "event-1043", "expectValues": values}, None)
             g.handler({"action": "appStatus", "appName": "event-1043", "expectValues": values, "expect": "present",
                        "acceptHealth": ["Suspended"]}, None)
-        self.assertEqual(st.call_args_list, [mock.call("event-1043", values, ["Healthy"]),
-                                             mock.call("event-1043", values, ["Suspended"])])
+        self.assertEqual(st.call_args_list, [mock.call("event-1043", values, ["Healthy"], None),
+                                             mock.call("event-1043", values, ["Suspended"], None)])
 
     def test_present_ignores_old_commit_sha(self):
         # 예전 입력(commitSha)이 와도 쓰지 않는다. expectValues가 없으면 sync·health만 본다
         with mock.patch.object(g, "app_status", return_value={"state": "READY"}) as st:
             g.handler({"action": "appStatus", "appName": "event-1043", "commitSha": SHA}, None)
-        st.assert_called_once_with("event-1043", {}, ["Healthy"])
+        st.assert_called_once_with("event-1043", {}, ["Healthy"], None)
 
     def test_unknown_expect(self):
         with self.assertRaises(ValueError):

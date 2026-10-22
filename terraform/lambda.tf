@@ -249,7 +249,7 @@ resource "aws_iam_role_policy" "event_json" {
   policy = data.aws_iam_policy_document.event_json.json
 }
 
-# kvs: 공유 KVS(40-edge) 하나의 Describe·Get·Put
+# kvs: 공유 KVS(40-edge) 하나의 Describe·Get·Put·Delete(WF4 정리 단계 delete, 인수인계 2차 4-6절)
 data "aws_iam_policy_document" "kvs" {
   statement {
     sid = "EventKeys"
@@ -257,6 +257,7 @@ data "aws_iam_policy_document" "kvs" {
       "cloudfront-keyvaluestore:DescribeKeyValueStore",
       "cloudfront-keyvaluestore:GetKey",
       "cloudfront-keyvaluestore:PutKey",
+      "cloudfront-keyvaluestore:DeleteKey",
     ]
     resources = [local.kvs_arn]
   }
