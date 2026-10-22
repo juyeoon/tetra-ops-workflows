@@ -188,6 +188,94 @@ class AppStatusTest(unittest.TestCase):
         self.assertEqual(out["state"], "READY")
 
 
+ECR = "261806339876.dkr.ecr.ap-northeast-2.amazonaws.com"
+EVENT3_VALUES = {"aggregate": False, "aggregateRun": 1, "eventId": "3", "image": {"tag": "4d242556"}, "scaledUp": False,
+                 "slug": "opo280u2", "stockLoad": False, "stockLoadRun": 1, "tenantId": "89ju8m4v5187", "trafficPlan": "S"}
+# WF1-2 CheckEventAppStatus가 넘기는 값(CommitEventValues − frozen). eventId는 숫자로 간다
+EVENT3_EXPECT = {"eventId": 3, "tenantId": "89ju8m4v5187", "slug": "opo280u2", "trafficPlan": "S",
+                 "scaledUp": False, "stockLoad": False, "aggregate": False}
+WF12_ACCEPT = ["Suspended", "Healthy"]
+
+
+def event3_app(values=EVENT3_VALUES, health="Suspended", sources=None):
+    """2-14 첫 실행의 event-3 앱(다중 소스: ECR 차트 + infra-k8s ref). comparedTo.source는 빈 repoURL뿐이다."""
+    if sources is None:
+        sources = [
+            {"chart": "tetra/charts/event", "repoURL": ECR, "targetRevision": "0.1.0",
+             "helm": {"releaseName": "event-3", "valueFiles": ["$infra/envs/dev/plans.yaml"], "valuesObject": values}},
+            {"ref": "infra", "repoURL": "http://gitlab.tetra/tetra/infra/infra-k8s.git", "targetRevision": "main"},
+        ]
+    return {"status": {
+        "sync": {"status": "Synced", "revisions": ["0.1.0", "c" * 40],
+                 "comparedTo": {"source": {"repoURL": ""}, "sources": sources}},
+        "health": {"status": health},
+    }}
+
+
+class MultiSourceTest(unittest.TestCase):
+    def judge(self, a, expect=EVENT3_EXPECT, accept=WF12_ACCEPT):
+        return g.judge_app(a, expect, accept)
+
+    def test_event3_is_ready(self):
+        state, detail = self.judge(event3_app())
+        self.assertEqual(state, "READY", detail)
+        self.assertIn('"eventId":"3"', detail)
+        self.assertIn("health=Suspended", detail)
+
+    def test_event_id_number_or_string(self):
+        for event_id in (3, "3", 3.0):
+            self.assertEqual(self.judge(event3_app(), expect={**EVENT3_EXPECT, "eventId": event_id})[0], "READY", event_id)
+        self.assertEqual(self.judge(event3_app(values={**EVENT3_VALUES, "eventId": 3}))[0], "READY")
+
+    def test_different_value_is_waiting(self):
+        state, detail = self.judge(event3_app(values={**EVENT3_VALUES, "scaledUp": True}))
+        self.assertEqual(state, "WAITING")
+        self.assertIn("mismatch=scaledUp", detail)
+        self.assertEqual(self.judge(event3_app(values={**EVENT3_VALUES, "eventId": "4"}))[0], "WAITING")
+
+    def test_missing_key_is_waiting(self):
+        values = {k: v for k, v in EVENT3_VALUES.items() if k != "trafficPlan"}
+        state, detail = self.judge(event3_app(values=values))
+        self.assertEqual(state, "WAITING")
+        self.assertIn('"trafficPlan":"(missing)"', detail)
+
+    def test_nested_value(self):
+        self.assertEqual(self.judge(event3_app(), expect={"image": {"tag": "4d242556"}})[0], "READY")
+        self.assertEqual(self.judge(event3_app(), expect={"image": {"tag": "other"}})[0], "WAITING")
+
+    def test_uses_first_source_with_chart_without_merging(self):
+        sources = [
+            {"repoURL": "x", "helm": {"valuesObject": {"eventId": "999"}}},  # chart 없는 소스는 건너뛴다
+            {"chart": "tetra/charts/event", "repoURL": ECR, "helm": {"valuesObject": EVENT3_VALUES}},
+            {"chart": "other", "repoURL": ECR, "helm": {"valuesObject": {"scaledUp": True}}},  # 합치지 않는다
+        ]
+        self.assertEqual(self.judge(event3_app(sources=sources))[0], "READY")
+
+    def test_source_without_chart_used_when_only_one(self):
+        sources = [{"repoURL": "x", "helm": {"valuesObject": EVENT3_VALUES}}, {"ref": "infra", "repoURL": "y"}]
+        self.assertEqual(self.judge(event3_app(sources=sources))[0], "READY")
+
+    def test_no_values_anywhere_is_waiting(self):
+        state, detail = self.judge(event3_app(sources=[{"ref": "infra", "repoURL": "y"}]))
+        self.assertEqual(state, "WAITING")
+        self.assertIn("no comparedTo valuesObject", detail)
+
+    def test_single_source_still_preferred(self):
+        # 단일 소스(tenant 앱) 회귀: source에 값이 있으면 sources는 보지 않는다
+        a = app()
+        a["status"]["sync"]["comparedTo"]["sources"] = [{"chart": "c", "helm": {"valuesObject": {"tenantId": "other0000001"}}}]
+        self.assertEqual(g.judge_app(a, TENANT_VALUES, ["Healthy"])[0], "READY")
+
+    def test_handler_with_event3(self):
+        api = mock.Mock()
+        api.get_namespaced_custom_object.return_value = event3_app()
+        with mock.patch.object(g, "custom_objects_api", return_value=api):
+            out = g.handler({"action": "appStatus", "appName": "event-3", "expectValues": EVENT3_EXPECT,
+                             "acceptHealth": WF12_ACCEPT}, None)
+        self.assertEqual(out["state"], "READY")
+        api.patch_namespaced_custom_object.assert_not_called()
+
+
 class ClusterInfoTest(unittest.TestCase):
     def test_env_values_skip_describe_cluster(self):
         with mock.patch.multiple(g, EKS_ENDPOINT="https://eks.example", EKS_CA_DATA="Q0E="), \
