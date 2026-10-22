@@ -350,12 +350,12 @@ def app_absence(app_name):
 def judge_app(app, expect_values, accept_health):
     """Application 상태로 READY / WAITING / DEGRADED를 정한다.
 
-    READY = sync Synced + health가 accept_health 중 하나 + status.sync.comparedTo.source.helm.valuesObject가
+    READY = sync Synced + health가 accept_health 중 하나 + comparedTo의 valuesObject(compared_values)가
     expect_values의 키·값을 모두 포함(normalize로 "1"과 1, "true"와 true를 같게 본다).
     ApplicationSet이 ops-values 파일을 읽어 앱의 valuesObject로 넣고 차트는 ECR에서 받으므로(10-21 확인),
     sync.revision은 차트 버전("0.1.0")이라 ops-values 커밋 SHA로는 판정할 수 없다. comparedTo는 ArgoCD가
     마지막으로 비교한 원하는 상태이고, Synced는 실제 리소스가 그것과 같다는 뜻이다.
-    TODO(미정): 다중 소스(comparedTo.sources)는 보지 않는다(지금 앱은 모두 단일 소스). 있으면 valuesObject 없음으로 WAITING
+    단일 소스(tenant 앱)·다중 소스(event 앱) 모두 compared_values가 비교할 valuesObject를 고른다.
     """
     status = app.get("status", {})
     sync = status.get("sync", {})
@@ -378,8 +378,24 @@ def judge_app(app, expect_values, accept_health):
 
 
 def compared_values(sync):
-    """status.sync.comparedTo.source.helm.valuesObject. 없으면 None."""
-    values = (((sync.get("comparedTo") or {}).get("source") or {}).get("helm") or {}).get("valuesObject")
+    """비교할 valuesObject. 없으면 None.
+
+    단일 소스(tenant 앱)는 comparedTo.source.helm.valuesObject. 다중 소스(event 앱: 차트 + infra-k8s ref)는
+    comparedTo.source가 {"repoURL": ""}처럼 비어 있고 값은 comparedTo.sources[]에 있다(10-22 확인). 그때는
+    helm.valuesObject가 있는 소스 중 chart가 있는 첫 소스를 쓴다(chart가 있는 것이 없으면 첫 소스). 여러 소스를 합치지 않는다.
+    """
+    compared_to = sync.get("comparedTo") or {}
+    values = helm_values(compared_to.get("source"))
+    if values is not None:
+        return values
+    sources = [s for s in compared_to.get("sources") or [] if helm_values(s) is not None]
+    if not sources:
+        return None
+    return helm_values(next((s for s in sources if s.get("chart")), sources[0]))
+
+
+def helm_values(source):
+    values = ((source or {}).get("helm") or {}).get("valuesObject") if isinstance(source, dict) else None
     return values if isinstance(values, dict) else None
 
 
