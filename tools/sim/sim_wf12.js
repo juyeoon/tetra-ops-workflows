@@ -12,12 +12,14 @@ const J = JSON.stringify;
 
 // JSONata와 따로 계산한 start_at − 90분(KST 문자열을 UTC처럼 다뤄 시간대 영향 없이 뺀다)
 function minus90(s) {
-  const d = new Date(Date.parse(s + 'Z') - 90 * 60 * 1000);
+  // const d = new Date(Date.parse(s + 'Z') - 90 * 60 * 1000); // TEST-LEAD 원래 값
+  const d = new Date(Date.parse(s + 'Z') - 15 * 60 * 1000); // TEST-LEAD 시험용 15분
   return d.toISOString().slice(0, 19);
 }
 // 입장 시각 = start_at − 60분, KST 오프셋 붙임(event.json entryOpenAt = 스케줄 entry_open_at)
 function minus60kst(s) {
-  return new Date(Date.parse(s + 'Z') - 60 * 60 * 1000).toISOString().slice(0, 19) + '+09:00';
+  // return new Date(Date.parse(s + 'Z') - 60 * 60 * 1000).toISOString().slice(0, 19) + '+09:00'; // TEST-LEAD 원래 값
+  return new Date(Date.parse(s + 'Z') - 5 * 60 * 1000).toISOString().slice(0, 19) + '+09:00'; // TEST-LEAD 시험용 5분
 }
 
 (async () => {
@@ -46,7 +48,8 @@ function minus60kst(s) {
   expect('CommitEventValues가 commitSha를 Assign하지 않음', !br(2).CommitEventValues.Assign);
   const json = await ev(S.WriteEventJson.Arguments, vars, {});
   expect('WriteEventJson key', json.Payload.key === 'events/live/1043/event.json');
-  expect('WriteEventJson entryOpenAt = start_at − 60분 +09:00', json.Payload.entryOpenAt === '2026-11-01T09:00:00+09:00', json.Payload.entryOpenAt);
+  // expect('WriteEventJson entryOpenAt = start_at − 60분 +09:00', json.Payload.entryOpenAt === '2026-11-01T09:00:00+09:00', json.Payload.entryOpenAt); // TEST-LEAD 원래 값
+  expect('WriteEventJson entryOpenAt = start_at − 5분 +09:00', json.Payload.entryOpenAt === '2026-11-01T09:55:00+09:00', json.Payload.entryOpenAt); // TEST-LEAD 시험용
   const kvs = await ev(S.PutEventKvs.Arguments, vars, {});
   expect('PutEventKvs init', J(kvs.Payload) === J({ action: 'init', key: 'a8k2m9x3.k7f2m9qx4b1t', eventId: 1043 }), J(kvs.Payload));
   const items = await ev(S.CreateSchedules.Items, vars, {});
@@ -78,7 +81,8 @@ function minus60kst(s) {
     '배너 확장자 없음': [{ banner_image_path: 'assets/banners/1043/banner' }, ['banner_image_path']],
     '배너 확장자 bmp': [{ banner_image_path: 'assets/banners/1043/banner.bmp' }, ['banner_image_path']],
     '배너 확장자 svg': [{ banner_image_path: 'assets/banners/1043/banner.svg' }, ['banner_image_path']],
-    'hosting_start_at이 start_at − 89분': [{ hosting_start_at: '2026-11-01T08:31:00' }, ['hosting_start_at']],
+    // 'hosting_start_at이 start_at − 89분': [{ hosting_start_at: '2026-11-01T08:31:00' }, ['hosting_start_at']], // TEST-LEAD 원래 값
+    'hosting_start_at이 start_at − 14분': [{ hosting_start_at: '2026-11-01T09:46:00' }, ['hosting_start_at']], // TEST-LEAD 시험용
     'hosting_start_at이 start_at 뒤': [{ hosting_start_at: '2026-11-01T11:00:00' }, ['hosting_start_at']],
     'hosting_start_at 형식 틀림(순서 검사와 중복 없이 한 번)': [{ hosting_start_at: '2026-10-31 10:00' }, ['hosting_start_at']],
     'traffic_plan_code BASIC': [{ traffic_plan_code: 'BASIC' }, ['traffic_plan_code']],
@@ -96,7 +100,8 @@ function minus60kst(s) {
 
   console.log('\n=== 통과해야 하는 경계 ===');
   for (const [label, patch, type] of [
-    ['hosting_start_at = start_at − 90분 정확히', { hosting_start_at: '2026-11-01T08:30:00' }, 'image/png'],
+    // ['hosting_start_at = start_at − 90분 정확히', { hosting_start_at: '2026-11-01T08:30:00' }, 'image/png'], // TEST-LEAD 원래 값
+    ['hosting_start_at = start_at − 15분 정확히', { hosting_start_at: '2026-11-01T09:45:00' }, 'image/png'], // TEST-LEAD 시험용
     ['배너 대문자 .PNG', { banner_image_path: 'assets/banners/1043/banner.PNG' }, 'image/png'],
     ['배너 .jpg', { banner_image_path: 'assets/banners/1043/banner.jpg' }, 'image/jpeg'],
     ['배너 .jpeg', { banner_image_path: 'assets/banners/1043/banner.jpeg' }, 'image/jpeg'],

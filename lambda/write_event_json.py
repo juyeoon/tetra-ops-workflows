@@ -16,7 +16,8 @@ from datetime import datetime, timedelta
 import boto3
 
 # 백엔드 설정 entry-open-before: 60m과 같은 값. MVP 동안 고정
-ENTRY_OPEN_BEFORE_MINUTES = 60
+# ENTRY_OPEN_BEFORE_MINUTES = 60  # TEST-LEAD 원래 값
+ENTRY_OPEN_BEFORE_MINUTES = 5  # TEST-LEAD 시험용(WF1-2 Init entryOpenAt 300000과 맞춤)
 KST_OFFSET = "+09:00"
 # 입력 일시는 시간대 표기 없는 KST. 소수점 초 없음
 INPUT_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
