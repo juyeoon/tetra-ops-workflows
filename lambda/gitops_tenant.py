@@ -39,7 +39,9 @@ GITLAB_TIMEOUT = 10
 # 일시 오류(5xx·409·429, 연결 오류·타임아웃)만 함수 안에서 짧게 다시 시도한다. 긴 대기는 상태 머신 루프로
 GITLAB_RETRIES = 2
 GITLAB_RETRY_SECONDS = 1
-# appStatus present에서 완료로 보는 health. WF1-2(scaledUp: false)는 ["Suspended"]를 넘긴다
+# appStatus present에서 완료로 보는 health. WF1-2는 ["Suspended", "Healthy"]를 넘긴다.
+# scaledUp: false 이벤트 앱은 infra-k8s argocd-cm의 ScaledObject health 설정(10-27)으로 Healthy다.
+# 그 전에는 KEDA 일시정지로 Suspended였고, 받는 값은 그대로 둔다
 DEFAULT_ACCEPT_HEALTH = ["Healthy"]
 NUMBER_PATTERN = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?")
 
