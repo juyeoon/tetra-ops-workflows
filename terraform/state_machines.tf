@@ -116,7 +116,7 @@ resource "aws_iam_role_policy" "state_machine_common" {
   policy = data.aws_iam_policy_document.state_machine_common[each.key].json
 }
 
-# WF5: 버킷 2개 생성·차단·암호화·정책, distribution tenant 생성·조회, 와일드카드 레코드 (../IAM_권한_목록.md)
+# WF5: 버킷 2개 생성·차단·암호화·정책, 로그 버킷 버전 관리·수명 주기, distribution tenant 생성·조회, 와일드카드 레코드 (../IAM_권한_목록.md)
 # distribution tenant에 us-east-1 인증서를 붙일 때 CloudFront가 호출자 권한으로 인증서를 확인하므로 acm:DescribeCertificate를 둔다(10-19).
 # TODO(첫 실행 확인): 첫 실행 때 더 필요한 권한이 있는지 확인(connection group 등). AccessDenied가 나면 Cause의 Action을 여기 더한다
 data "aws_iam_policy_document" "tenant_provision" {
@@ -127,6 +127,12 @@ data "aws_iam_policy_document" "tenant_provision" {
       local.content_bucket_arn_pattern,
       "arn:aws:s3:::tetra-audit-logs-${var.env}-*",
     ]
+  }
+  # 로그 버킷만: 발급 이력 5년·리포트 2년 보관, Object Lock 대비 버전 관리(11-02). putBucketLifecycleConfiguration의 IAM 이름은 s3:PutLifecycleConfiguration
+  statement {
+    sid       = "AuditBucketRetention"
+    actions   = ["s3:PutBucketVersioning", "s3:PutLifecycleConfiguration"]
+    resources = ["arn:aws:s3:::tetra-audit-logs-${var.env}-*"]
   }
   statement {
     sid       = "ContentBucketPolicy"
