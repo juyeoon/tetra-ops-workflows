@@ -68,8 +68,8 @@ locals {
   gitlab_url       = data.terraform_remote_state.gitlab.outputs.gitlab_url
   gitlab_ec2_sg_id = data.terraform_remote_state.gitlab.outputs.security_group_ids["gitlab-ec2"]
 
-  # 20-platform
-  alarms_topic_arn = data.terraform_remote_state.platform.outputs.alarms_topic_arn
+  # 20-platform: 경보 토픽 {critical, warning, email} 중 critical(AWS Chatbot → Slack urgent 채널)
+  alarm_critical_topic_arn = data.terraform_remote_state.platform.outputs.alarm_topic_arns["critical"]
 
   # 30-eks
   eks_cluster_name     = data.terraform_remote_state.eks.outputs.cluster_name
