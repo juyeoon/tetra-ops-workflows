@@ -1,4 +1,4 @@
-# DLQ에 메시지가 1개라도 있으면 SNS tetra-{env}-alarms(20-platform)로 알린다. DLQ 5개 모두 같은 조건.
+# DLQ에 메시지가 1개라도 있으면 20-platform critical 토픽 tetra-{env}-alarms-critical(AWS Chatbot → Slack urgent 채널)로 알린다. 복구(OK)도 같은 곳. 메일 토픽은 쓰지 않는다. DLQ 5개 모두 같은 조건.
 # 스케줄러 DLQ: 스케줄이 WF2-1·2-2·4를 끝내 시작하지 못함 → 운영자가 해당 흐름을 수동 시작.
 # 규칙 DLQ: 결과 이벤트를 결과 큐에 넣지 못함 → Console이 결과를 모름(hosting_status·provisioning_status가 그대로).
 # 결과 DLQ 3개: Console 리스너가 maxReceiveCount번 처리하지 못함 → DB 상태가 PENDING에 멈출 수 있음.
@@ -35,6 +35,6 @@ resource "aws_cloudwatch_metric_alarm" "dlq_messages" {
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
-  alarm_actions       = [local.alarms_topic_arn]
-  ok_actions          = [local.alarms_topic_arn]
+  alarm_actions       = [local.alarm_critical_topic_arn]
+  ok_actions          = [local.alarm_critical_topic_arn]
 }
