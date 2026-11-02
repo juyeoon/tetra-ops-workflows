@@ -214,6 +214,85 @@
                   "Next": "AuditLogsFailed"
                 }
               ],
+              "Next": "Versioning_Tenant_AuditLogs"
+            },
+            "Versioning_Tenant_AuditLogs": {
+              "Type": "Task",
+              "Comment": "상용화 때 Object Lock을 켤 수 있게 버전 관리를 켠다(11-02). Object Lock은 지금 걸지 않는다. 덮어쓰기라 재실행해도 같다",
+              "Resource": "arn:aws:states:::aws-sdk:s3:putBucketVersioning",
+              "Arguments": {
+                "Bucket": "{% $auditBucketName %}",
+                "VersioningConfiguration": {
+                  "Status": "Enabled"
+                }
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "Versioning_Tenant_AuditLogs"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "AuditLogsFailed"
+                }
+              ],
+              "Next": "Lifecycle_Tenant_AuditLogs"
+            },
+            "Lifecycle_Tenant_AuditLogs": {
+              "Type": "Task",
+              "Comment": "보관 기간(11-02): 발급 이력 CSV issuance-history/ 5년(1827일, 전자상거래법 거래 기록), 리포트 reports/ 2년(731일, 감사 로그와 같은 기간). 버전 관리로 남는 이전 버전은 30일 뒤 삭제, 끝나지 않은 멀티파트 업로드는 7일 뒤 정리. 규칙 전체를 덮어쓰기라 재실행해도 같다. 규칙 ID는 SDK 필드 이름 Id(API 문서 표기 ID 아님)",
+              "Resource": "arn:aws:states:::aws-sdk:s3:putBucketLifecycleConfiguration",
+              "Arguments": {
+                "Bucket": "{% $auditBucketName %}",
+                "LifecycleConfiguration": {
+                  "Rules": [
+                    {
+                      "Id": "issuance-history-5y",
+                      "Status": "Enabled",
+                      "Filter": {
+                        "Prefix": "issuance-history/"
+                      },
+                      "Expiration": {
+                        "Days": 1827
+                      },
+                      "NoncurrentVersionExpiration": {
+                        "NoncurrentDays": 30
+                      }
+                    },
+                    {
+                      "Id": "reports-2y",
+                      "Status": "Enabled",
+                      "Filter": {
+                        "Prefix": "reports/"
+                      },
+                      "Expiration": {
+                        "Days": 731
+                      },
+                      "NoncurrentVersionExpiration": {
+                        "NoncurrentDays": 30
+                      }
+                    },
+                    {
+                      "Id": "abort-mpu",
+                      "Status": "Enabled",
+                      "Filter": {},
+                      "AbortIncompleteMultipartUpload": {
+                        "DaysAfterInitiation": 7
+                      }
+                    }
+                  ]
+                }
+              },
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "Assign": {
+                    "branchFailedState": "Lifecycle_Tenant_AuditLogs"
+                  },
+                  "Output": "{% $states.errorOutput %}",
+                  "Next": "AuditLogsFailed"
+                }
+              ],
               "End": true
             },
             "AuditLogsFailed": {
