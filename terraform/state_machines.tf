@@ -224,9 +224,9 @@ resource "aws_sfn_state_machine" "lifecycle" {
 }
 
 # TEST-LEAD: 시험용으로 wf1-2/EventRegister.asl.json Init의 리드타임을 줄였다. 시험 뒤 원래 값으로 되돌린다.
-# TEST-LEAD:   inputErrors hosting_start_at ≤ start_at − 90분: 5400000 (지금 900000 = 15분)
-# TEST-LEAD:   eventOpenScheduleAt start_at − 90분: 5400000 (지금 900000 = 15분)
-# TEST-LEAD:   entryOpenAt start_at − 60분: 3600000 (지금 300000 = 5분)
+# TEST-LEAD:   inputErrors hosting_start_at ≤ start_at − 90분: 5400000 (지금 1500000 = 25분)
+# TEST-LEAD:   eventOpenScheduleAt start_at − 90분: 5400000 (지금 1500000 = 25분)
+# TEST-LEAD:   entryOpenAt start_at − 60분: 3600000 (지금 900000 = 15분. 900000은 이제 준비가 아니라 입장 값)
 resource "aws_sfn_state_machine" "event_register" {
   name     = "${local.name_prefix}-event-register"
   type     = "STANDARD"
