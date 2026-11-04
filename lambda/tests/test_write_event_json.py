@@ -29,7 +29,7 @@ EXPECTED = {
     "eventId": 1043,
     "name": "추석맞이 전상품 쿠폰 발급",
     # "entryOpenAt": "2026-11-01T09:00:00+09:00",  # TEST-LEAD 원래 값
-    "entryOpenAt": "2026-11-01T09:55:00+09:00",  # TEST-LEAD 시험용 5분
+    "entryOpenAt": "2026-11-01T09:45:00+09:00",  # TEST-LEAD 시험용 15분
     "startAt": "2026-11-01T10:00:00+09:00",
     "endAt": "2026-11-01T12:00:00+09:00",
     "bannerUrl": "/banner.png",
@@ -52,7 +52,7 @@ def payload(**overrides):
         "layoutConfig": LAYOUT_STRING,
         # WF1-2 Init이 계산해 넘긴다(MR B). Lambda는 형식과 startAt − 60분만 검사한다
         # "entryOpenAt": "2026-11-01T09:00:00+09:00",  # TEST-LEAD 원래 값
-        "entryOpenAt": "2026-11-01T09:55:00+09:00",  # TEST-LEAD 시험용 5분
+        "entryOpenAt": "2026-11-01T09:45:00+09:00",  # TEST-LEAD 시험용 15분
     }
     p.update(overrides)
     return p
@@ -115,30 +115,30 @@ class BuildTest(unittest.TestCase):
 
     def test_time_prefix_kept_verbatim(self):
         # doc = build(startAt="2026-11-01T10:07:09", endAt="2026-11-01T23:59:59", entryOpenAt="2026-11-01T09:07:09+09:00")  # TEST-LEAD 원래 값
-        doc = build(startAt="2026-11-01T10:07:09", endAt="2026-11-01T23:59:59", entryOpenAt="2026-11-01T10:02:09+09:00")  # TEST-LEAD 시험용 5분
+        doc = build(startAt="2026-11-01T10:07:09", endAt="2026-11-01T23:59:59", entryOpenAt="2026-11-01T09:52:09+09:00")  # TEST-LEAD 시험용 15분
         self.assertEqual(doc["startAt"], "2026-11-01T10:07:09+09:00")
         self.assertEqual(doc["endAt"], "2026-11-01T23:59:59+09:00")
         # self.assertEqual(doc["entryOpenAt"], "2026-11-01T09:07:09+09:00")  # TEST-LEAD 원래 값
-        self.assertEqual(doc["entryOpenAt"], "2026-11-01T10:02:09+09:00")  # TEST-LEAD 시험용 5분
+        self.assertEqual(doc["entryOpenAt"], "2026-11-01T09:52:09+09:00")  # TEST-LEAD 시험용 15분
 
     def test_entry_open_crosses_midnight_and_month(self):
         # doc = build(startAt="2026-11-01T00:30:00", entryOpenAt="2026-10-31T23:30:00+09:00")  # TEST-LEAD 원래 값
-        doc = build(startAt="2026-11-01T00:03:00", entryOpenAt="2026-10-31T23:58:00+09:00")  # TEST-LEAD 시험용 5분
+        doc = build(startAt="2026-11-01T00:03:00", entryOpenAt="2026-10-31T23:48:00+09:00")  # TEST-LEAD 시험용 15분
         # self.assertEqual(doc["entryOpenAt"], "2026-10-31T23:30:00+09:00")  # TEST-LEAD 원래 값
-        self.assertEqual(doc["entryOpenAt"], "2026-10-31T23:58:00+09:00")  # TEST-LEAD 시험용 5분
+        self.assertEqual(doc["entryOpenAt"], "2026-10-31T23:48:00+09:00")  # TEST-LEAD 시험용 15분
 
     def test_rejects_bad_entry_open_format(self):
         # 오프셋 자릿수가 틀린 값, 오프셋 없음, UTC 등은 event.json에 쓰지 않는다
         # for bad in ("2026-11-01T09:00:00+009:00", "2026-11-01T09:00:00", "2026-11-01T09:00:00Z",  # TEST-LEAD 원래 값
-        for bad in ("2026-11-01T09:55:00+009:00", "2026-11-01T09:55:00", "2026-11-01T09:55:00Z",  # TEST-LEAD 시험용 5분
+        for bad in ("2026-11-01T09:45:00+009:00", "2026-11-01T09:45:00", "2026-11-01T09:45:00Z",  # TEST-LEAD 시험용 15분
                     # "2026-11-01T00:00:00+00:00", "2026-11-01T09:00+09:00", "", None):  # TEST-LEAD 원래 값
-                    "2026-11-01T00:55:00+00:00", "2026-11-01T09:55+09:00", "", None):  # TEST-LEAD 시험용 5분
+                    "2026-11-01T00:45:00+00:00", "2026-11-01T09:45+09:00", "", None):  # TEST-LEAD 시험용 15분
             with self.assertRaises(w.InvalidEventData, msg=repr(bad)):
                 build(entryOpenAt=bad)
 
     def test_rejects_entry_open_not_60_minutes_before(self):
         # for bad in ("2026-11-01T09:00:01+09:00", "2026-11-01T08:59:59+09:00", "2026-11-01T10:00:00+09:00"):  # TEST-LEAD 원래 값
-        for bad in ("2026-11-01T09:55:01+09:00", "2026-11-01T09:54:59+09:00", "2026-11-01T10:00:00+09:00"):  # TEST-LEAD 시험용 5분
+        for bad in ("2026-11-01T09:45:01+09:00", "2026-11-01T09:44:59+09:00", "2026-11-01T10:00:00+09:00"):  # TEST-LEAD 시험용 15분
             with self.assertRaises(w.InvalidEventData, msg=bad):
                 build(entryOpenAt=bad)
 
