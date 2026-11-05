@@ -60,11 +60,17 @@ def find_existing_certificate(domain_name):
 
 
 def wait_validation_record(arn):
-    # 요청 직후에는 ResourceRecord가 비어 있어 몇 초 기다려야 한다
-    for _ in range(30):
-        cert = acm.describe_certificate(CertificateArn=arn)["Certificate"]
-        record = cert["DomainValidationOptions"][0].get("ResourceRecord")
+    # 요청 직후 몇 초는 DomainValidationOptions가 아예 없거나(11-03 KeyError) ResourceRecord가 비어 있고,
+    # 인증서를 아직 못 찾을 수도 있다(ACM 문서: 두 필드 모두 Required No, 요청 직후 몇 초 지연).
+    # 셋 다 "아직"으로 보고 기다린다. 인증서 도메인이 하나라 DVO도 하나다
+    for attempt in range(1, 31):
+        try:
+            cert = acm.describe_certificate(CertificateArn=arn)["Certificate"]
+        except acm.exceptions.ResourceNotFoundException:
+            cert = {}
+        record = (cert.get("DomainValidationOptions") or [{}])[0].get("ResourceRecord")
         if record:
+            print(f"validation record ready after {attempt} describe(s)")
             return record
         time.sleep(2)
     raise TimeoutError(f"validation record not ready: {arn}")
